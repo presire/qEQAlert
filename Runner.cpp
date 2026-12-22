@@ -292,7 +292,7 @@ void Runner::fetchAlert()
 
     // 緊急地震速報(警報)および発生した地震情報を取得
     // デフォルト
-    // 緊急地震速報(警報) : 30[秒]以内の最新情報 (1件のみ)
+    // 緊急地震速報(警報) : 30[秒]以内 (JMAから取得する場合は120[秒]以内) の最新情報 (1件のみ)
     // 発生した地震情報 : 5[分]以内の最新情報 (1件のみ)
 
     // ただし、緊急地震速報(警報)としての内容や配信品質は無保証であるため、利用は非推奨となっている
@@ -687,7 +687,7 @@ int Runner::getConfiguration(QString &filepath)
                 std::cout << QString("緊急地震速報(警報)の取得間隔が不正です 設定値 : %1").arg(m_EQInfoInterval).toStdString() << std::endl;
                 std::cout << QString("強制的に30[秒]に設定されます").toStdString() << std::endl;
 
-                m_EQInfoInterval = 10;
+                m_EQInfoInterval = 30;
             }
             m_EQInfoInterval *= 1000;
         }
@@ -748,16 +748,17 @@ bool Runner::validateAndResetJsonFile(const QString &filePath)
 
         // JSONファイルの構造を確認
         QJsonParseError parseError;
-        QJsonDocument::fromJson(jsonData, &parseError);
+        const auto document = QJsonDocument::fromJson(jsonData, &parseError);
 
-        if (parseError.error != QJsonParseError::NoError) {
-            // JSONファイルの構造が不正の場合
-            std::cerr << QString("ログファイルの構造が不正です: %1").arg(parseError.errorString()).toStdString() << std::endl;
+        if (!document.isArray()) {
+            // JSONファイルの構造が不正の場合 (ログファイルはJSON配列である必要がある)
+            auto reason = parseError.error != QJsonParseError::NoError ? parseError.errorString() : QString("JSON配列ではありません");
+            std::cerr << QString("ログファイルの構造が不正です: %1").arg(reason).toStdString() << std::endl;
             std::cerr << QString("ログファイルを初期化します").toStdString() << std::endl;
 
-            // 空のJSONオブジェクトを作成
-            QJsonObject   emptyObject;
-            QJsonDocument emptyDoc(emptyObject);
+            // 空のJSON配列を作成
+            QJsonArray    emptyArray;
+            QJsonDocument emptyDoc(emptyArray);
 
             // 空のJSONをファイルに書き込み
             if (!File.open(QIODevice::WriteOnly | QIODevice::Truncate)) {

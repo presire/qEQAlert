@@ -91,17 +91,9 @@ int Poster::PostforCreateThread(const QUrl &url, THREAD_INFO &ThreadInfo)
                                        ThreadInfo.bbs,      // BBS名
                                        ThreadInfo.time      // エポックタイム (UNIXタイムまたはPOSIXタイム)
                                        );
-        auto postData   = postMessage.toUtf8();             // POSTデータをバイト列へ変換
 
         // POSTデータの文字コードをShift-JISへエンコード
-#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
-        QStringEncoder encoder("Shift-JIS");
-        encodedPostData = encoder(postData);
-#else
-        QTextCodec *codec;  // Shift-JIS用エンコードオブジェクト
-        codec           = QTextCodec::codecForName("Shift-JIS");
-        encodedPostData = codec->fromUnicode(postData);
-#endif
+        encodedPostData = encodeStringToShiftJIS(postMessage);
     }
 
     // ContentTypeHeaderをHTTPリクエストに設定
@@ -163,17 +155,9 @@ int Poster::PostforWriteThread(const QUrl &url, THREAD_INFO &ThreadInfo)
                                        ThreadInfo.time,     // エポックタイム (UNIXタイムまたはPOSIXタイム)
                                        ThreadInfo.key       // 書き込むスレッド番号 (スレッドに書き込む場合は入力する)
                                        );
-        auto postData   = postMessage.toUtf8();             // POSTデータをバイト列へ変換
 
         // POSTデータの文字コードをShift-JISへエンコード
-#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
-        QStringEncoder encoder("Shift-JIS");
-        encodedPostData = encoder(postData);
-#else
-        QTextCodec *codec;  // Shift-JIS用エンコードオブジェクト
-        codec           = QTextCodec::codecForName("Shift-JIS");
-        encodedPostData = codec->fromUnicode(postData);
-#endif
+        encodedPostData = encodeStringToShiftJIS(postMessage);
     }
 
     // ContentTypeHeaderをHTTPリクエストに設定
@@ -310,10 +294,10 @@ int Poster::replyPostFinished(QNetworkReply *reply, const QUrl &url, const THREA
         }
 
         // ベースURLを構築
-        QUrl baseUrl = url.adjusted(QUrl::RemovePath | QUrl::RemoveQuery | QUrl::RemoveFragment);
+        QUrl baseUrl = url.adjusted(QUrl::RemoveUserInfo | QUrl::RemovePath | QUrl::RemoveQuery | QUrl::RemoveFragment);
 
         // ベースURLとパスを繋げて新規作成したスレッドのURLを取得
-        m_NewThreadURL = baseUrl.scheme() + "://" + baseUrl.host() + fetcher.GetThreadPath();
+        m_NewThreadURL = baseUrl.toString() + fetcher.GetThreadPath();
 
         // 新規作成したスレッド番号を取得
         m_NewThreadNum = fetcher.GetThreadNum();
@@ -340,14 +324,30 @@ QString Poster::GetNewThreadNum() const
 
 
 // 文字列をShift-JISにエンコードする
-[[maybe_unused]] QByteArray Poster::encodeStringToShiftJIS(const QString &str)
+QByteArray Poster::encodeStringToShiftJIS(const QString &str)
 {
+    // QtのShift-JIS (CP932) では変換できない文字を、同じ字形の変換可能な文字に置き換える
+    static const std::pair<char16_t, char16_t> replacements[] = {
+        {0x301C, 0xFF5E},   // 〜 (波ダッシュ)
+        {0x2212, 0xFF0D},   // − (マイナス記号)
+        {0x2014, 0x2015},   // — (ダッシュ)
+        {0x2016, 0x2225},   // ‖ (双柱)
+        {0x00A2, 0xFFE0},   // ¢
+        {0x00A3, 0xFFE1},   // £
+        {0x00AC, 0xFFE2},   // ¬
+    };
+
+    QString text = str;
+    for (const auto &[from, to] : replacements) {
+        text.replace(QChar(from), QChar(to));
+    }
+
 #if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
     QStringEncoder encoder("Shift-JIS");
-    return encoder(str);
+    return encoder(text);
 #else
     QTextCodec *codec = QTextCodec::codecForName("Shift-JIS");
-    return codec->fromUnicode(str);
+    return codec->fromUnicode(text);
 #endif
 }
 

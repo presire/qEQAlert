@@ -19,13 +19,11 @@
 
 
 // 緊急地震速報(警報)のログファイル
+// 緊急地震速報(警報)のログファイル
 struct ALERTLOG {
-    QString     ID;             // 地震ID
-    QString     Title,          // スレッドのタイトル
-                ThreadURL,      // スレッドのURL
-                ThreadNum,      // スレッド番号
-                ReportDateTime, // 緊急地震速報(警報)の報告時刻
-                Url;            // 緊急地震速報(警報)のURL
+    QString     Title,           // スレッドのタイトル
+                ThreadURL,       // スレッドのURL
+                ThreadNum;       // スレッド番号
 };
 
 
@@ -93,6 +91,8 @@ public:     // Variables
                 m_VarComment,       // その他付加文
                 m_FreeFormComment;  // 自由付加文
     QString     m_URL;              // 取得した緊急地震速報(警報)のURL
+    QString     m_EventID;          // イベントID (JMAのEventID または P2P地震情報のissue.eventId)
+    bool        m_Cancelled{false}; // 取り消された緊急地震速報かどうか
 
 public:     // Methods
     explicit EarthQuakeAlert() = default;                           // デフォルトコンストラクタ
@@ -230,6 +230,7 @@ private:    // Variables
     COMMONDATA                              m_CommonData;       // ログファイルの情報と共用するための構造体
     EarthQuakeAlert                         m_Alert;            // 緊急地震速報(警報)のデータ
     ALERTLOG                                m_AlertLog;         // 緊急地震速報(警報)のログファイルのデータ
+    QList<ALERTLOG>                         m_CancelTargets;    // 取り消し速報をまだ書き込んでいない既存スレッド
     EarthQuakeInfo                          m_Info;             // 発生した地震情報のデータ
     INFOLOG                                 m_InfoLog;          // 発生した地震情報のログファイルのデータ
     THREAD_INFO                             m_ThreadInfo;       // スレッドの新規作成あるいは既存のスレッドに書き込みするための情報
@@ -237,10 +238,12 @@ private:    // Variables
 public:     // Variables
 
 private:    // Methods
-    int         onEQDownloaded_for_JMA(bool bAlert);                            // JMAから発生した地震情報のURLを取得する
+    int         onEQDownloaded_for_JMA(bool bAlert);                            // JMAから緊急地震速報(警報)または発生した地震情報を取得して整形する
+    int         SelectAlert_for_JMA(const QList<QPair<QString, QDateTime>> &entries);   // JMAの緊急地震速報(警報)のURLと更新時刻から、書き込む緊急地震速報(警報)を取得して整形する
     int         DownloadContents(const QUrl &url);                              // JMAから取得した地震情報のデータを取得する
     int         onEQDownloaded_for_P2P();                                       // 緊急地震速報(警報)および発生した地震情報のデータを取得する
     int         FormattingData_for_JMA(bool bAlert);                            // JMAから取得した地震情報を整形する
+    bool        IsNormalReport(const QDomElement &root);                        // JMAの電文が訓練・試験等ではなく、通常の電文かどうかを確認する
     bool        GetElementText(const QDomElement &parent,
                                const QString &tagName,
                                QString &result);
@@ -248,7 +251,11 @@ private:    // Methods
     int         FormattingThreadInfo();                                         // 整形した地震情報のデータをスレッド情報へ整形する
     int         AddEQInfoImage(EQIMAGEINFO &EQImageInfo);                       // Yahoo天気・災害の地震情報一覧にアクセスして、震度分布の画像を検索・追記する
     int         Post(int EQCode, bool bCreateThread = true);                    // スレッドを新規作成する
-    [[nodiscard]] bool  SearchAlertEQID(const QString &searchValue) const;      // 緊急地震速報(警報)のログファイルから地震情報を検索する
+    int         PostCancel();                                                   // 取り消し速報を同じ地震の全ての既存スレッドに書き込む
+    [[nodiscard]] bool  SearchAlertEQID(const QString &searchValue,             // 緊急地震速報(警報)のログファイルから地震情報を検索する
+                                        QString *pLoggedID = nullptr) const;
+    [[nodiscard]] bool  SearchAlertEQIDByEventID(const QString &eventId);       // 緊急地震速報(警報)のログファイルからイベントIDで検索し、取り消し速報を書き込む既存スレッドを取得する
+
     [[nodiscard]] bool  SearchInfoEQID(const QString &ID) const;                // 地震情報のログファイルから同じ地震IDが存在するかどうかを確認する
     [[nodiscard]] bool  SearchInfoEQID(const QString &ID,                       // 地震情報のログファイルから同じ地震IDの"ReportDateTime"キーの日時が存在するかどうかを確認する
                                        const QString &reportDateTime) const;
