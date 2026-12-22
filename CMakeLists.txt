@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.18)
-project(qEQAlert VERSION 0.4.2 LANGUAGES C CXX)
+project(qEQAlert VERSION 0.4.3 LANGUAGES C CXX)
 
 
 # Linuxのみビルドを許可
