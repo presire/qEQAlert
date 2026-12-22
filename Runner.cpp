@@ -13,6 +13,7 @@
 #include <stdexcept>
 #include "Runner.h"
 #include "CommandLineParser.h"
+#include "JsonLog.h"
 
 
 #ifdef Q_OS_LINUX
@@ -734,42 +735,21 @@ int Runner::getConfiguration(QString &filepath)
 bool Runner::validateAndResetJsonFile(const QString &filePath)
 {
     try {
-        // ファイルを開く
-        QFile File(filePath);
-        if (!File.open(QIODevice::ReadOnly)) {
-            throw std::runtime_error(QString("ファイルのオープンに失敗しました %1").arg(File.fileName()).toStdString());
+        QJsonArray jsonArray;
+        JsonLog::ReadStatus status = JsonLog::ReadStatus::Loaded;
+        if (!JsonLog::readArray(filePath, jsonArray, &status)) {
+            throw std::runtime_error("ログファイルの読み込みに失敗しました");
         }
 
-        // ファイルの読み込み
-        QByteArray jsonData = File.readAll();
+        if (status == JsonLog::ReadStatus::Missing) {
+            throw std::runtime_error("ファイルが存在しません");
+        }
 
-        // ファイルを閉じる
-        File.close();
-
-        // JSONファイルの構造を確認
-        QJsonParseError parseError;
-        const auto document = QJsonDocument::fromJson(jsonData, &parseError);
-
-        if (!document.isArray()) {
-            // JSONファイルの構造が不正の場合 (ログファイルはJSON配列である必要がある)
-            auto reason = parseError.error != QJsonParseError::NoError ? parseError.errorString() : QString("JSON配列ではありません");
-            std::cerr << QString("ログファイルの構造が不正です: %1").arg(reason).toStdString() << std::endl;
-            std::cerr << QString("ログファイルを初期化します").toStdString() << std::endl;
-
-            // 空のJSON配列を作成
-            QJsonArray    emptyArray;
-            QJsonDocument emptyDoc(emptyArray);
-
-            // 空のJSONをファイルに書き込み
-            if (!File.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-                throw std::runtime_error("ログファイルのオープンに失敗しました");
-            }
-            if (File.write(emptyDoc.toJson()) == -1) {
+        // 空のファイルは、空のJSON配列で初期化する (不正なファイルは、読み込み時に退避して初期化済み)
+        if (status == JsonLog::ReadStatus::Empty) {
+            if (!JsonLog::writeArray(filePath, jsonArray)) {
                 throw std::runtime_error("ログファイルの初期化に失敗しました");
             }
-
-            // ファイルを閉じる
-            File.close();
         }
     }
     catch (const std::runtime_error &ex) {
@@ -798,7 +778,13 @@ void Runner::onReadyRead()
 {
     // 標準入力から1行のみ読み込む
     QTextStream tstream(stdin);
-    QString line = tstream.readLine();
+    QString line;
+    if (!tstream.readLineInto(&line)) {
+        // EOFまたは読み込みエラー (systemdでは標準入力が/dev/nullとなる) の場合は、
+        // 常に読み取り可能となる標準入力でイベントループが空回りしないよう通知を無効化する
+        m_pNotifier->setEnabled(false);
+        return;
+    }
 
     if (line.compare("q", Qt::CaseInsensitive) == 0) {
         m_stopRequested.store(true);

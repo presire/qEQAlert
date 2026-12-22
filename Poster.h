@@ -39,7 +39,7 @@ class Poster : public QObject
     Q_OBJECT
 
 private:
-    std::unique_ptr<QNetworkAccessManager> m_pManager;      // 掲示板にアクセスするためのネットワークオブジェクト
+    QNetworkAccessManager                  &m_Manager;      // 掲示板にアクセスするための共有ネットワークオブジェクト (所有者は呼び出し元)
     QList<QNetworkCookie>                  m_Cookies;       // 掲示板のクッキー
     QUrl                                   m_URL;           // 書き込み用URL
     QString                                m_NewThreadURL,  // 新規作成したスレッドのURL
@@ -47,6 +47,8 @@ private:
 
 private:
     int         replyCookieFinished(QNetworkReply *reply);                      // GETデータ(クッキー)を確認する
+    QNetworkReply *sendPost(const QUrl &url, const QByteArray &postData);       // POSTデータを送信して、応答を待機する
+    int         replyPostError(QNetworkReply *reply);                           // POSTに失敗した場合に、掲示板が受理していないかどうかを判定する
     int         replyPostFinished(QNetworkReply *reply,                         // POSTデータ送信後のレスポンスを確認する
                                   const THREAD_INFO &ThreadInfo);
     int         replyPostFinished(QNetworkReply *reply, const QUrl &url,        // POSTデータ送信後のレスポンスを確認する
@@ -56,11 +58,16 @@ private:
     [[maybe_unused]] static QString     urlEncode(const QByteArray& byteArray);        // エンコードされたバイト列をURLエンコードする
 
 public:
-    explicit    Poster(QObject *parent = nullptr);
+    explicit    Poster(QNetworkAccessManager &manager, QObject *parent = nullptr);
     ~Poster() override = default;
     int         fetchCookies(const QUrl &url);                                  // 掲示板のクッキーを取得する
+    // PostforWriteThread / PostforCreateThreadの戻り値
+    //    0 : 成功
+    //   -1 : 掲示板は確実に受理していない
+    //   -2 : 掲示板が受理したかどうか不明
     int         PostforWriteThread(const QUrl &url, THREAD_INFO &threadInfo);   // 特定のスレッドに書き込む
     int         PostforCreateThread(const QUrl &url, THREAD_INFO &threadInfo);  // スレッドを新規作成する
+    static QString  receivedText(const QString &text, bool shiftjis);           // 送信した文字列を、掲示板が受け取る内容に変換する
     [[nodiscard]] QString     GetNewThreadURL() const;                          // 新規作成したスレッドのURLを取得する
     [[nodiscard]] QString     GetNewThreadNum() const;                          // 新規作成したスレッド番号を取得する
 

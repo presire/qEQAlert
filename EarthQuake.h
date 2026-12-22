@@ -13,6 +13,7 @@
 #include <QTextStream>
 #include <QObject>
 #include <QException>
+#include <QHash>
 #include <memory>
 #include "Image.h"
 #include "Poster.h"
@@ -219,6 +220,16 @@ struct INFOLOG {
 };
 
 
+// 掲示板が受理したかどうか不明の投稿、または、ログファイルにまだ保存していない投稿
+struct PENDINGPOST {
+    THREAD_INFO     Sent;           // 送信した内容
+    bool            bCreateThread;  // スレッドの新規作成かどうか
+    bool            bPosted;        // 掲示板に書き込まれていることを確認済みかどうか
+    QString         ThreadURL,      // 書き込んだスレッドのURL
+                    ThreadNum;      // 書き込んだスレッド番号
+};
+
+
 // 地震情報とスレッド情報を管理するクラス
 class Worker : public QObject
 {
@@ -227,6 +238,10 @@ class Worker : public QObject
 private:    // Variables
     std::unique_ptr<QNetworkAccessManager>  m_pEQManager;       // 緊急地震速報(警報)および発生した地震情報と通信するネットワークオブジェクト
     QByteArray                              m_ReplyData;        // 緊急地震速報(警報)のデータおよび発生した地震情報のデータを保存するオブジェクト
+    QHash<QString, int>                     m_InfoResults;      // JMAの発生した地震情報の電文URLと確定した整形結果 (2 または 3)
+                                                                // 同じ電文の再取得を防ぐため、initialize()では初期化しない
+    QHash<QString, PENDINGPOST>             m_PendingPosts;     // 結果が不明、または、ログファイルに未保存の投稿 (PostIDメソッドの値と投稿)
+                                                                // 次回の取得で二重投稿を防ぐため、initialize()では初期化しない
     COMMONDATA                              m_CommonData;       // ログファイルの情報と共用するための構造体
     EarthQuakeAlert                         m_Alert;            // 緊急地震速報(警報)のデータ
     ALERTLOG                                m_AlertLog;         // 緊急地震速報(警報)のログファイルのデータ
@@ -251,6 +266,10 @@ private:    // Methods
     int         FormattingThreadInfo();                                         // 整形した地震情報のデータをスレッド情報へ整形する
     int         AddEQInfoImage(EQIMAGEINFO &EQImageInfo);                       // Yahoo天気・災害の地震情報一覧にアクセスして、震度分布の画像を検索・追記する
     int         Post(int EQCode, bool bCreateThread = true);                    // スレッドを新規作成する
+    [[nodiscard]] QString PostID(int EQCode) const;                             // 投稿を識別する値を取得する
+    int         CheckPendingPost(int EQCode, bool &bCreateThread);              // 前回までの投稿が掲示板に書き込まれているかどうかを確認する
+    int         FindPost(PENDINGPOST &post);                                    // 送信した内容が掲示板に書き込まれているかどうかを確認する
+    int         RecordInfo(bool bCreateThread, bool bLogged);                   // 書き込んだ地震情報をログファイルに保存する
     int         PostCancel();                                                   // 取り消し速報を同じ地震の全ての既存スレッドに書き込む
     [[nodiscard]] bool  SearchAlertEQID(const QString &searchValue,             // 緊急地震速報(警報)のログファイルから地震情報を検索する
                                         QString *pLoggedID = nullptr) const;
@@ -258,10 +277,11 @@ private:    // Methods
 
     [[nodiscard]] bool  SearchInfoEQID(const QString &ID) const;                // 地震情報のログファイルから同じ地震IDが存在するかどうかを確認する
     [[nodiscard]] bool  SearchInfoEQID(const QString &ID,                       // 地震情報のログファイルから同じ地震IDの"ReportDateTime"キーの日時が存在するかどうかを確認する
-                                       const QString &reportDateTime) const;
-    bool        GetExistObject(const QString &hypo);                            // 地震情報のログファイルから同じ震源地のオブジェクトを取得する
-    bool        GetExistObject();                                               // 地震情報のログファイルから最も震度の大きい都道府県名のオブジェクトを取得する
-    bool        isExistThread(const QUrl &url, const QString &title);           // 過去に作成したスレッドが生存しているかどうかを確認する
+                                       const QString &reportDateTime,
+                                       bool *pLogged = nullptr) const;
+    int         GetExistObject(const QString &hypo);                            // 地震情報のログファイルから同じ震源地のオブジェクトを取得する
+    int         GetExistObject();                                               // 地震情報のログファイルから最も震度の大きい都道府県名のオブジェクトを取得する
+    int         isExistThread(const QUrl &url, const QString &title);           // 過去に作成したスレッドが生存しているかどうかを確認する
     int         CompareThreadTitle(const QUrl &url, const QString &title);      // !chttコマンドでスレッドのタイトルが正常に変更されているかどうかを判断する
                                                                                 // !chttコマンドは、防弾嫌儲系のみ使用可能
     int         CheckLastThreadNum();                                           // 書き込むスレッドのレス数が上限に達しているかどうかを確認する

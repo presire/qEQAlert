@@ -69,7 +69,7 @@ public:     // Variables
 private:    // Methods
     int     getConfiguration(QString &filepath);                    // このソフトウェアの設定ファイルの情報を取得
     bool    validateAndResetJsonFile(const QString &filePath);      // JSONファイルの構造が正常かどうかを確認
-                                                                    // 不正な場合は、空のJSONファイルで上書き
+                                                                    // 不正な場合は、退避してから空のJSON配列で初期化
 
 public:  // Methods
     explicit    Runner(QCoreApplication &app, QStringList args, QObject *parent = nullptr);

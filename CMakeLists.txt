@@ -94,6 +94,7 @@ add_executable(qEQAlert
     Poster.cpp              Poster.h
     Image.cpp               Image.h
     LockFileGuard.cpp       LockFileGuard.h
+    JsonLog.cpp             JsonLog.h
     CommandLineParser.cpp   CommandLineParser.h
 )
 
@@ -135,23 +136,9 @@ endif()
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "riscv64")
     message("Detected RISC-V64 architecture")
 
-    # RISC-V64用の基本的なフラグを設定
+    # 命令セットはコンパイラの標準設定に従う
+    # (コンパイラがV拡張に対応していても、実行するCPUが対応しているとは限らないため、-march=rv64gcvは指定しない)
     target_compile_definitions(qEQAlert PRIVATE RISCV64)
-
-    # RISC-V Vector Extension (RVV) のサポートをチェック
-    include(CheckCXXCompilerFlag)
-
-    # RVV 1.0をチェック
-    CHECK_CXX_COMPILER_FLAG("-march=rv64gcv" COMPILER_SUPPORTS_RVV)
-    if(COMPILER_SUPPORTS_RVV)
-        message("RISC-V Vector Extension (RVV) is supported")
-        target_compile_definitions(qEQAlert PRIVATE RISCV_VECTOR)
-        set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -march=rv64gcv")
-    else()
-        # RVVが利用できない場合は、標準的なRISC-V64の設定
-        message("RISC-V Vector Extension (RVV) is not supported, using standard rv64gc")
-        set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -march=rv64gc")
-    endif()
 endif()
 
 ## バージョン情報

@@ -10,7 +10,7 @@
 #include "HtmlFetcher.h"
 
 
-HtmlFetcher::HtmlFetcher(QObject *parent) : m_pManager(std::make_unique<QNetworkAccessManager>(this)) , QObject{parent}
+HtmlFetcher::HtmlFetcher(QNetworkAccessManager &manager, QObject *parent) : QObject{parent}, m_Manager(manager)
 {
 }
 
@@ -18,8 +18,45 @@ HtmlFetcher::HtmlFetcher(QObject *parent) : m_pManager(std::make_unique<QNetwork
 HtmlFetcher::~HtmlFetcher() = default;
 
 
+// ネットワーク層のエラーかどうかを確認する (HTTPステータスによるエラーは含まない)
+// HTTP/2の接続やストリームをサーバが拒否した場合は、ProtocolUnknownErrorまたはProtocolFailureになる
+bool HtmlFetcher::isNetworkError(const QNetworkReply *reply)
+{
+    const auto error = reply->error();
+
+    return (error != QNetworkReply::NoError && error <= QNetworkReply::UnknownNetworkError) ||
+           error == QNetworkReply::ProtocolUnknownError || error == QNetworkReply::ProtocolFailure;
+}
+
+
+// Shift-JISまたはUTF-8のバイト列をデコードする
+QString HtmlFetcher::decode(const QByteArray &data, bool bShiftJIS)
+{
+    if (!bShiftJIS) return QString::fromUtf8(data);
+
+#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+    QStringDecoder decoder("Shift-JIS");
+    return decoder.decode(data);
+#else
+    return QTextCodec::codecForName("Shift-JIS")->toUnicode(data);
+#endif
+}
+
+
 // Webページにアクセスして、特定の属性を取得する
 int HtmlFetcher::fetch(const QUrl &url, bool redirect, const QString &_xpath, bool bShiftJIS)
+{
+    QByteArray data;
+    const int  iRet = fetchData(url, redirect, data);
+    if (iRet) return iRet;
+
+    // 本文の一部を取得
+    return fetchElement(data, _xpath, bShiftJIS);
+}
+
+
+// Webページにアクセスして、本文を取得する
+int HtmlFetcher::fetchData(const QUrl &url, bool redirect, QByteArray &data)
 {
     // リダイレクトを自動的にフォロー
     QNetworkRequest request(url);
@@ -28,52 +65,53 @@ int HtmlFetcher::fetch(const QUrl &url, bool redirect, const QString &_xpath, bo
         request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, true);
     }
 
-    auto pReply = m_pManager->get(request);
+    // タイムアウトを10[秒]に設定
+    request.setTransferTimeout(10000);
+
+    // 書き込み時に取得したクッキーは送信しない
+    request.setAttribute(QNetworkRequest::CookieLoadControlAttribute, QNetworkRequest::Manual);
+
+    // 投稿直後の確認で、途中のキャッシュが返す古い内容を使用しないようにする
+    request.setRawHeader("Cache-Control", "no-cache");
+
+    auto pReply = m_Manager.get(request);
 
     // レスポンス待機
     QEventLoop loop;
     QObject::connect(pReply, &QNetworkReply::finished, &loop, &QEventLoop::quit);
     loop.exec();
 
-    // 本文の一部を取得
-    return fetchElement(pReply, _xpath, bShiftJIS);
+    if (pReply->error() != QNetworkReply::NoError) {
+        // ステータスコードの確認
+        int           statusCode    = pReply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        const bool    bNetworkError = isNetworkError(pReply);
+        const QString errorString   = pReply->errorString();
+        pReply->deleteLater();
+
+        // 半開状態のHTTP/2接続が残ると以降の通信が全て失敗するため、接続キャッシュを破棄する
+        if (bNetworkError) m_Manager.clearConnectionCache();
+
+        if (statusCode == 404 || statusCode == 410) {
+            // 該当スレッドが存在しない(落ちている)場合
+            return 1;
+        }
+
+        std::cerr << "エラー : " << errorString.toStdString() << std::endl;
+
+        return bNetworkError ? -2 : -1;
+    }
+
+    data = pReply->readAll();
+    pReply->deleteLater();
+
+    return 0;
 }
 
 
 // ダウンロードしたHTMLの内容から特定の属性の値を取得する
-int HtmlFetcher::fetchElement(QNetworkReply *reply, const QString &_xpath, bool bShiftJIS)
+int HtmlFetcher::fetchElement(const QByteArray &data, const QString &_xpath, bool bShiftJIS)
 {
-    if (reply->error() != QNetworkReply::NoError) {
-        // ステータスコードの確認
-        int statusCode = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
-        if (statusCode == 404) {
-            // 該当スレッドが存在しない(落ちている)場合
-            reply->deleteLater();
-            return 1;
-        }
-
-        std::cerr << "エラー : " << reply->errorString().toStdString();
-        reply->deleteLater();
-
-        return -1;
-    }
-
-    QString htmlContent;
-    if (bShiftJIS) {
-        // Shift-JISからUTF-8へデコード
-#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
-        QByteArray SJISData = reply->readAll();
-
-        QStringDecoder decoder("Shift-JIS");
-        htmlContent         = decoder.decode(SJISData);
-#else
-        auto codec  = QTextCodec::codecForName("Shift-JIS");
-        htmlContent = codec->toUnicode(reply->readAll());
-#endif
-    }
-    else {
-         htmlContent = reply->readAll();
-    }
+    const QString htmlContent = decode(data, bShiftJIS);
 
     // libxml2の初期化
     xmlInitParser();
@@ -84,19 +122,15 @@ int HtmlFetcher::fetchElement(QNetworkReply *reply, const QString &_xpath, bool 
     xmlDocPtr doc = htmlReadDoc((const xmlChar*)htmlContent.toStdString().c_str(), nullptr, "UTF-8", HTML_PARSE_RECOVER | HTML_PARSE_NOERROR | HTML_PARSE_NOWARNING);
     if (doc == nullptr) {
         std::cerr << QString("エラー: スレッドURLからHTMLのパースに失敗しました").toStdString() << std::endl;
-        reply->deleteLater();
-
         return -1;
     }
 
     // XPathで特定の要素を検索
-    auto *xpath = xmlStrdup((const xmlChar*)_xpath.toUtf8().constData());
-    xmlXPathObjectPtr result = getNodeset(doc, xpath);
+    const QByteArray xpath = _xpath.toUtf8();
+    xmlXPathObjectPtr result = getNodeset(doc, reinterpret_cast<const xmlChar*>(xpath.constData()));
     if (result == nullptr) {
         std::cerr << QString("エラー: スレッドURLからノードの取得に失敗しました").toStdString() << std::endl;
         xmlFreeDoc(doc);
-        reply->deleteLater();
-
         return -1;
     }
 
@@ -120,9 +154,6 @@ int HtmlFetcher::fetchElement(QNetworkReply *reply, const QString &_xpath, bool 
 
     xmlXPathFreeObject(result);
     xmlFreeDoc(doc);
-    xmlCleanupParser();
-
-    reply->deleteLater();
 
     return 0;
 }
@@ -179,6 +210,8 @@ int HtmlFetcher::extractThreadPath(const QString &htmlContent, const QString &bb
 
             // content属性を取得
             xmlChar* content = xmlGetProp(node, (xmlChar*)"content");
+            if (content == nullptr) continue;
+
             std::string contentStr((char*)content);
             xmlFree(content);
 
@@ -253,7 +286,10 @@ int HtmlFetcher::fetchLastThreadNum(const QUrl &url, bool redirect, const QStrin
         request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, true);
     }
 
-    auto pReply = m_pManager->get(request);
+    // タイムアウトを10[秒]に設定
+    request.setTransferTimeout(10000);
+
+    auto pReply = m_Manager.get(request);
 
     // レスポンス待機
     QEventLoop loop;
@@ -263,6 +299,7 @@ int HtmlFetcher::fetchLastThreadNum(const QUrl &url, bool redirect, const QStrin
     // レスポンスの取得
     if (pReply->error() != QNetworkReply::NoError) {
         std::cerr << QString("エラー : %1").arg(pReply->errorString()).toStdString() << std::endl;
+        if (isNetworkError(pReply)) m_Manager.clearConnectionCache();
         pReply->deleteLater();
 
         return -1;
@@ -285,8 +322,8 @@ int HtmlFetcher::fetchLastThreadNum(const QUrl &url, bool redirect, const QStrin
     }
 
     // XPathで特定の要素を検索
-    auto *xpath = xmlStrdup((const xmlChar*)_xpath.toUtf8().constData());
-    xmlXPathObjectPtr result = getNodeset(doc, xpath);
+    const QByteArray xpath = _xpath.toUtf8();
+    xmlXPathObjectPtr result = getNodeset(doc, reinterpret_cast<const xmlChar*>(xpath.constData()));
     if (result == nullptr) {
         std::cerr << QString("エラー : ノードの取得に失敗").toStdString() << std::endl;
         xmlFreeDoc(doc);
@@ -317,9 +354,6 @@ int HtmlFetcher::fetchLastThreadNum(const QUrl &url, bool redirect, const QStrin
     // libxml2オブジェクトの破棄
     xmlXPathFreeObject(result);
     xmlFreeDoc(doc);
-
-    // libxml2のクリーンアップ
-    xmlCleanupParser();
 
     pReply->deleteLater();
 

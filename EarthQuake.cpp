@@ -5,6 +5,7 @@
 #include "EarthQuake.h"
 #include "HtmlFetcher.h"
 #include "LockFileGuard.h"
+#include "JsonLog.h"
 
 
 EarthQuake::EarthQuake(COMMONDATA CommonData, THREAD_INFO ThreadInfo, EQIMAGEINFO &EQImageInfo,
@@ -70,14 +71,17 @@ int EarthQuake::EQProcessInfo()
 }
 
 
+// ネットワークオブジェクトは、接続を再利用するためにWorkerごとに1つだけ生成する
 Worker::Worker(QObject *parent) : QObject(parent)
 {
+    m_pEQManager = std::make_unique<QNetworkAccessManager>();
 }
 
 
 Worker::Worker(COMMONDATA commondata, THREAD_INFO threadInfo, QObject *parent)
     : m_CommonData(std::move(commondata)), m_ThreadInfo(std::move(threadInfo)), QObject(parent)
 {
+    m_pEQManager = std::make_unique<QNetworkAccessManager>();
 }
 
 
@@ -126,13 +130,18 @@ int Worker::ProcessEQAlert()
     }
 
     // 掲示板にスレッドを新規作成する
-    if (Post(m_Alert.m_Code)) {
+    bool       bCreateThread = true;
+    const auto iPending      = CheckPendingPost(m_Alert.m_Code, bCreateThread);
+    if (iPending == -1 || (iPending == 0 && Post(m_Alert.m_Code))) {
         // スレッドの新規作成に失敗した場合
         return -1;
     }
 
     // 地震IDを地震情報のログファイルに保存
-    if (!m_Alert.m_ID.isEmpty()) m_Alert.AddLog(m_CommonData.LogFile, m_AlertLog);
+    // 保存に失敗した場合は、次回の取得で再投稿せずに保存のみ再試行する
+    if (!m_Alert.m_ID.isEmpty() && m_Alert.AddLog(m_CommonData.LogFile, m_AlertLog)) return -1;
+
+    m_PendingPosts.remove(PostID(m_Alert.m_Code));
 
     return 0;
 }
@@ -156,7 +165,10 @@ int Worker::PostCancel()
         m_ThreadInfo.key  = target.ThreadNum;
         m_ThreadInfo.time = QString::number(GetEpocTime());
 
-        if (Post(m_Alert.m_Code, false)) {
+        const auto postID        = PostID(m_Alert.m_Code);
+        bool       bCreateThread = false;
+        const auto iPending      = CheckPendingPost(m_Alert.m_Code, bCreateThread);
+        if (iPending == -1 || (iPending == 0 && Post(m_Alert.m_Code, false))) {
             // 書き込みに失敗した場合も、残りのスレッドには書き込む
             std::cerr << QString("エラー: 取り消し速報の書き込みに失敗しました (スレッド番号: %1)").arg(target.ThreadNum).toStdString() << std::endl;
             bFailed = true;
@@ -169,6 +181,8 @@ int Worker::PostCancel()
 
         // 書き込みを記録できない場合は、繰り返し書き込むことを防ぐため中断する
         if (m_Alert.AddLog(m_CommonData.LogFile, target)) return -1;
+
+        m_PendingPosts.remove(postID);
     }
 
     return bFailed ? -1 : 0;
@@ -223,106 +237,95 @@ int Worker::ProcessEQInfo(EQIMAGEINFO &EQImageInfo)
     // 発生した地震情報のログファイルに同じ震源地が存在し、かつ、該当スレッドが生存している場合のみ既存のスレッドに書き込む
     // それ以外は、スレッドを新規作成する
     // ただし、ログファイルに同じ震源地が存在し、かつ、該当スレッドが生存していない場合は、ログファイルから該当するオブジェクトを削除する
-    if (GetExistObject(m_Info.m_Name)) {
+    const auto iLogged = GetExistObject(m_Info.m_Name);
 #else
     // 発生した地震情報のログファイルに同じ都道府県(最大震度)が存在し、かつ、該当スレッドが生存している場合のみ既存のスレッドに書き込む
     // それ以外は、スレッドを新規作成する
     // ただし、ログファイルに同じ都道府県(最大震度)が存在し、かつ、該当スレッドが生存していない場合は、ログファイルから該当するオブジェクトを削除する
-    if (GetExistObject()) {
+    const auto iLogged = GetExistObject();
 #endif
-        // 発生した地震情報のログファイルに同じ震源地が存在する場合
+    if (iLogged == -1) {
+        // 既存のスレッドの有無を判断できない場合は書き込まず、次回の取得で再試行する
+        return -1;
+    }
 
-        // ログファイルから過去に作成したスレッドのURLが生存しているかどうかを確認
-        if (isExistThread(QUrl(m_InfoLog.ThreadURL), m_InfoLog.Title)) {
-            // 過去に作成したスレッドのURLが生存している場合、既存のスレッドに書き込む
+    // 書き込むスレッドを選択する前に、前回までの投稿の結果を確認する
+    // (!chttコマンド等でスレッドの状態が変わると、同じ地震情報でも異なるスレッドが選択されるため)
+    bool       bCreateThread = true;
+    const auto iPending      = CheckPendingPost(m_Info.m_Code, bCreateThread);
+    if (iPending == -1) return -1;
 
-            // !chttコマンドを使用する場合 (防弾嫌儲系の掲示板で使用可能)
-            if (m_CommonData.bChangeTitle) {
-                m_ThreadInfo.message = AddChttCommand(m_ThreadInfo.subject, m_ThreadInfo.message);
-            }
+    if (iPending == 0) {
+        bCreateThread = true;
 
-            // 地震情報のログファイルからスレッド番号をセット
-            if (!m_InfoLog.ThreadNum.isEmpty()) {
-                m_ThreadInfo.key = m_InfoLog.ThreadNum;
-            }
-            else {
-                std::cerr << QString("エラー : スレッド番号が不明です").toStdString() << std::endl;
+        if (iLogged == 1) {
+            // ログファイルから過去に作成したスレッドのURLが生存しているかどうかを確認
+            const auto iExist = isExistThread(QUrl(m_InfoLog.ThreadURL), m_InfoLog.Title);
+            if (iExist == -1) {
+                // スレッドの生存を判断できない場合は書き込まず、次回の取得で再試行する
                 return -1;
             }
 
-            // 既存のスレッドに書き込む
-            if (Post(m_Info.m_Code, false)) {
-                // 既存のスレッドの書き込みに失敗した場合
-                return -1;
-            }
+            if (iExist == 1) {
+                // 過去に作成したスレッドのURLが生存している場合、既存のスレッドに書き込む
+                bCreateThread = false;
 
-            // ログファイルの更新
-            if (m_CommonData.bChangeTitle) {
-                // !chttコマンドが有効の場合
-                // スレッドのタイトルが変更されているかどうかを確認
-                if (!CompareThreadTitle(QUrl(m_InfoLog.ThreadURL), m_InfoLog.Title)) {
-                    // スレッドのタイトルが変更された場合 (!chttコマンドが成功した場合)
-                    // 変更されたスレッドのタイトル、地震ID、地震発生日時を地震情報のログファイルに追加・更新
-                    if (!m_Info.m_ID.isEmpty()) {
-                        if (m_Info.UpdateInfo(m_CommonData.LogFile, true, m_ThreadInfo.subject, m_CommonData.iGetInfo)) return -1;
-                    }
+                // !chttコマンドを使用する場合 (防弾嫌儲系の掲示板で使用可能)
+                if (m_CommonData.bChangeTitle) {
+                    m_ThreadInfo.message = AddChttCommand(m_ThreadInfo.subject, m_ThreadInfo.message);
+                }
+
+                // 地震情報のログファイルからスレッド番号をセット
+                if (!m_InfoLog.ThreadNum.isEmpty()) {
+                    m_ThreadInfo.key = m_InfoLog.ThreadNum;
                 }
                 else {
-                    // スレッドのタイトルが変更されていない場合 (!chttコマンドが失敗している場合)
-                    // または、スレッドのタイトルの抽出に失敗した場合
-                    // 地震IDおよび地震発生日時を地震情報のログファイルに追加・更新
-                    if (!m_Info.m_ID.isEmpty()) {
-                        if (m_Info.UpdateInfo(m_CommonData.LogFile, false, "", m_CommonData.iGetInfo)) return -1;
-                    }
-                }
-            }
-            else {
-                // !chttコマンドが無効の場合
-                // 地震IDおよび地震発生日時を地震情報のログファイルに追加・更新
-                if (!m_Info.m_ID.isEmpty()) {
-                    if (m_Info.UpdateInfo(m_CommonData.LogFile, false, "", m_CommonData.iGetInfo)) return -1;
+                    std::cerr << QString("エラー : スレッド番号が不明です").toStdString() << std::endl;
+                    return -1;
                 }
             }
         }
-        else {
-            // 過去に作成したスレッドのURLが生存していない場合、スレッドを新規作成
-            if (Post(m_Info.m_Code)) {
-                // スレッドの新規作成に失敗した場合
-                return -1;
-            }
 
-            // 過去に作成したスレッドがあるオブジェクトをログファイルから削除
-#if (QEQALERT_VERSION_MAJOR == 0 && QEQALERT_VERSION_MINOR == 1 && QEQALERT_VERSION_PATCH <= 2)
-            if (DeleteObject(m_Info.m_Name)) {
-#else
-            if (DeleteObject(m_Info.m_MaxIntPrefs)) {
-#endif
-                // ログファイルから生存していないスレッド情報の削除に失敗した場合
-                return -1;
-            }
-
-            // 地震ID、地震発生日時、スレッド情報を地震情報のログファイルに新規保存
-            if (!m_Info.m_ID.isEmpty()) {
-                if (m_Info.AddInfo(m_CommonData.LogFile, m_InfoLog.Title, m_InfoLog.ThreadURL, m_InfoLog.ThreadNum, m_CommonData.iGetInfo)) return -1;
-            }
-        }
+        // スレッドの新規作成、または、既存のスレッドに書き込む
+        if (Post(m_Info.m_Code, bCreateThread)) return -1;
     }
-    else {
-        // 地震情報のログファイルに同じ震源地(都道府県)が存在しない場合
 
-        // スレッドを新規作成する
-        if (Post(m_Info.m_Code)) {
-            // スレッドの新規作成に失敗した場合
-            return -1;
-        }
+    // 保存に失敗した場合は、次回の取得で再投稿せずに保存のみ再試行する
+    if (!m_Info.m_ID.isEmpty() && RecordInfo(bCreateThread, iLogged == 1)) return -1;
 
-        // 地震ID、地震発生日時、スレッド情報を地震情報のログファイルに新規保存
-        if (!m_Info.m_ID.isEmpty()) {
-            if (m_Info.AddInfo(m_CommonData.LogFile, m_InfoLog.Title, m_InfoLog.ThreadURL, m_InfoLog.ThreadNum, m_CommonData.iGetInfo)) return -1;
-        }
-    }
+    m_PendingPosts.remove(PostID(m_Info.m_Code));
 
     return 0;
+}
+
+
+// 書き込んだ地震情報をログファイルに保存する
+int Worker::RecordInfo(bool bCreateThread, bool bLogged)
+{
+    if (!bCreateThread) {
+        // 既存のスレッドに書き込んだ場合
+        // !chttコマンドが有効の場合は、スレッドのタイトルが変更されているかどうかを確認
+        // スレッドのタイトルが変更された場合 (!chttコマンドが成功した場合) は、変更されたスレッドのタイトルも更新
+        const bool bChanged = m_CommonData.bChangeTitle &&
+                              CompareThreadTitle(QUrl(m_InfoLog.ThreadURL), m_InfoLog.Title) == 0;
+        const auto title    = bChanged ? m_ThreadInfo.subject : m_InfoLog.Title;
+
+        const auto iRet = m_Info.UpdateInfo(m_CommonData.LogFile, bChanged, title, m_CommonData.iGetInfo);
+        if (iRet != 1) return iRet;
+
+        // ログファイルが初期化された等の理由で更新するオブジェクトが存在しない場合は、新規保存する
+        return m_Info.AddInfo(m_CommonData.LogFile, title, m_InfoLog.ThreadURL, m_InfoLog.ThreadNum, m_CommonData.iGetInfo);
+    }
+
+    // 過去に作成したスレッドが生存していない場合、該当するオブジェクトをログファイルから削除
+#if (QEQALERT_VERSION_MAJOR == 0 && QEQALERT_VERSION_MINOR == 1 && QEQALERT_VERSION_PATCH <= 2)
+    if (bLogged && DeleteObject(m_Info.m_Name)) return -1;
+#else
+    if (bLogged && DeleteObject(m_Info.m_MaxIntPrefs)) return -1;
+#endif
+
+    // 地震ID、地震発生日時、スレッド情報を地震情報のログファイルに新規保存
+    return m_Info.AddInfo(m_CommonData.LogFile, m_InfoLog.Title, m_InfoLog.ThreadURL, m_InfoLog.ThreadNum, m_CommonData.iGetInfo);
 }
 
 
@@ -359,140 +362,108 @@ int Worker::onEQDownloaded_for_JMA(bool bAlert)
         }
     }
 
-    // レスポンス待機の設定
-    QEventLoop loop;
-    m_pEQManager = std::make_unique<QNetworkAccessManager>();
-    connect(m_pEQManager.get(), &QNetworkAccessManager::finished, &loop, &QEventLoop::quit);
+    // JMA(気象庁)の地震情報の取得
+    if (DownloadContents(QUrl(m_CommonData.EQInfoURL))) return -1;
 
-    // JMA(気象庁)の地震情報へGETリクエストを送信
-    QUrl url(m_CommonData.EQInfoURL);
-    QNetworkRequest request(url);
-
-    // タイムアウトを3[秒]に設定
-    request.setTransferTimeout(3000);
-
-    auto pReply = m_pEQManager->get(request);
-
-    // レスポンス待機
-    loop.exec();
-
-    // レスポンスの確認
     QString     idValue = "";   // 発生した地震情報のURL
     QList<QPair<QString, QDateTime>> alertEntries;  // 緊急地震速報 (警報) のURLとフィードの更新時刻 (新しい順)
     QStringList infoURLs;       // 発生した地震情報のURL (新しい順)
 
-    if (pReply->error() == QNetworkReply::NoError) {
-        // 正常に取得した場合
-        // XMLファイルをダウンロード
-        m_ReplyData = pReply->readAll();
+    // QDomDocumentクラスを使用してXMLデータをパース
+    QDomDocument doc;
+    if (!doc.setContent(m_ReplyData)) {
+        // XMLファイルのパースに失敗した場合
+        std::cerr << QString("エラー : XMLファイル(JMA)のパースに失敗しました").toStdString() << std::endl;
+        return -1;
+    }
 
-        // QDomDocumentクラスを使用してXMLデータをパース
-        QDomDocument doc;
-        if (doc.setContent(m_ReplyData)) {
-            // ドキュメントのルート要素から、<entry>タグを持つ要素のリストを取得する
-            QDomElement  root      = doc.documentElement();
-            QDomNodeList entryList = root.elementsByTagName("entry");
+    // ドキュメントのルート要素から、<entry>タグを持つ要素のリストを取得する
+    QDomElement  root      = doc.documentElement();
+    QDomNodeList entryList = root.elementsByTagName("entry");
 
-            // XMLファイルに<entry>タグが存在するかどうかを確認する
-            if (!entryList.isEmpty()) {
-                // <entry>タグが存在する場合
+    // XMLファイルに<entry>タグが存在するかどうかを確認する
+    if (!entryList.isEmpty()) {
+        // <entry>タグが存在する場合
 
-                for (auto i = 0; i < entryList.count(); i++) {
-                    // <entry>タグの値を取得する
-                    QDomElement firstEntry = entryList.at(i).toElement();
+        for (auto i = 0; i < entryList.count(); i++) {
+            // <entry>タグの値を取得する
+            QDomElement firstEntry = entryList.at(i).toElement();
 
-                    // <entry>タグ内にある<id>タグの値を取得する
-                    QDomElement idElement = firstEntry.firstChildElement("id");
+            // <entry>タグ内にある<id>タグの値を取得する
+            QDomElement idElement = firstEntry.firstChildElement("id");
 
-                    // XMLファイルに<entry>タグ -> <id>タグが存在するかどうかを確認する
-                    if (!idElement.isNull()) {
-                        // <id>タグが存在する場合、その値を取得する
-                        idValue = idElement.text();
+            // XMLファイルに<entry>タグ -> <id>タグが存在するかどうかを確認する
+            if (!idElement.isNull()) {
+                // <id>タグが存在する場合、その値を取得する
+                idValue = idElement.text();
 
-                        // <id>タグの値に"VXSE"という文字列が含まれているかどうかを確認する
-                        if (bAlert) {
-                            // "VXSE43"という文字列が含まれている場合は、それが緊急地震速報 (警報) のURLである
-                            // "VXSE44" : 緊急地震速報 (予報 - 配信終了予定)
-                            // "VXSE45" : 緊急地震速報 (地震動予報)
-                            // "VXSE47" : リアルタイム震度電文
-                            // 仕様 : https://www.data.jma.go.jp/eew/data/nc/katsuyou/reference.pdf
-                            // 仕様 : https://xml.kishou.go.jp/tec_material.html
-                            if (idValue.contains("VXSE43", Qt::CaseSensitive)) {
-                                auto updated = firstEntry.firstChildElement("updated").text();
-                                alertEntries.append({idValue, QDateTime::fromString(updated, Qt::ISODate)});
-                            }
-                        }
-                        else {
-                            // "VXSE51"(震度速報) あるいは "VXSE53"(震源・震度に関する情報) という文字列が含まれている場合は、それが発生した地震情報のURLである
-                            // なお、"VXSE52"(震源速報) はフォーマットが異なる部分も多いため、取得しない
-                            if (idValue.contains("VXSE51", Qt::CaseSensitive) || idValue.contains("VXSE53", Qt::CaseSensitive)) {
-                                infoURLs.append(idValue);
-                            }
-                        }
+                // <id>タグの値に"VXSE"という文字列が含まれているかどうかを確認する
+                if (bAlert) {
+                    // "VXSE43"という文字列が含まれている場合は、それが緊急地震速報 (警報) のURLである
+                    // "VXSE44" : 緊急地震速報 (予報 - 配信終了予定)
+                    // "VXSE45" : 緊急地震速報 (地震動予報)
+                    // "VXSE47" : リアルタイム震度電文
+                    // 仕様 : https://www.data.jma.go.jp/eew/data/nc/katsuyou/reference.pdf
+                    // 仕様 : https://xml.kishou.go.jp/tec_material.html
+                    if (idValue.contains("VXSE43", Qt::CaseSensitive)) {
+                        auto updated = firstEntry.firstChildElement("updated").text();
+                        alertEntries.append({idValue, QDateTime::fromString(updated, Qt::ISODate)});
                     }
                 }
-
-                if (!alertEntries.isEmpty()) {
-                    // JMAから緊急地震速報 (警報) の地震情報(XML)の取得
-                    pReply->deleteLater();
-
-                    return SelectAlert_for_JMA(alertEntries);
-                }
-
-                if (!infoURLs.isEmpty()) {
-                    // JMAから発生した地震情報(XML)の取得
-                    pReply->deleteLater();
-
-                    for (const auto &infoURL : std::as_const(infoURLs)) {
-                        // 震度速報あるいは震源・震度に関する情報のURLから発生した地震情報の取得
-                        if (DownloadContents(QUrl(infoURL))) return -1;
-
-                        // 訓練・試験等の電文の場合のみ、次に新しい地震情報を確認する
-                        auto iRet = FormattingData_for_JMA(false);
-                        if (iRet != 2) return iRet;
+                else {
+                    // "VXSE51"(震度速報) あるいは "VXSE53"(震源・震度に関する情報) という文字列が含まれている場合は、それが発生した地震情報のURLである
+                    // なお、"VXSE52"(震源速報) はフォーマットが異なる部分も多いため、取得しない
+                    if (idValue.contains("VXSE51", Qt::CaseSensitive) || idValue.contains("VXSE53", Qt::CaseSensitive)) {
+                        infoURLs.append(idValue);
                     }
-
-                    return -1;
                 }
-
-                // 地震情報のURLが記載されていない場合
-                std::cout << QString("地震情報のURLがありません").toStdString() << std::endl;
-                pReply->deleteLater();
-
-                return -1;
-            }
-            else {
-                // <entry>タグが存在しない場合
-                std::cerr << QString("エラー : <entry>タグが存在しません").toStdString() << std::endl;
-                pReply->deleteLater();
-
-                return -1;
             }
         }
-        else {
-            // XMLファイルのパースに失敗した場合
-            std::cerr << QString("エラー : XMLファイル(JMA)のパースに失敗しました").toStdString() << std::endl;
-            pReply->deleteLater();
+
+        if (!alertEntries.isEmpty()) {
+            // JMAから緊急地震速報 (警報) の地震情報(XML)の取得
+            return SelectAlert_for_JMA(alertEntries);
+        }
+
+        if (!infoURLs.isEmpty()) {
+            // 現在のフィードに記載されていない電文の整形結果は破棄する
+            for (auto it = m_InfoResults.begin(); it != m_InfoResults.end();) {
+                if (infoURLs.contains(it.key())) ++it;
+                else                             it = m_InfoResults.erase(it);
+            }
+
+            // JMAから発生した地震情報(XML)の取得
+            for (const auto &infoURL : std::as_const(infoURLs)) {
+                // 整形結果が確定している電文は再取得しない
+                auto iRet = m_InfoResults.value(infoURL, 0);
+                if (iRet == 0) {
+                    // 震度速報あるいは震源・震度に関する情報のURLから発生した地震情報の取得
+                    if (DownloadContents(QUrl(infoURL))) return -1;
+
+                    iRet = FormattingData_for_JMA(false);
+
+                    // 次回以降も結果が変わらないもの (2 および 3) のみ保存する
+                    if (iRet == 2 || iRet == 3) m_InfoResults.insert(infoURL, iRet);
+                }
+
+                // 訓練・試験等の電文の場合のみ、次に新しい地震情報を確認する
+                if (iRet != 2) return iRet;
+            }
 
             return -1;
         }
 
-#ifdef _DEBUG
-        std::cout << m_ReplyData.constData() << std::endl;
-#endif
-
-    }
-    else {
-        // 地震情報の取得に失敗した場合
-        std::cerr << QString("エラー : 地震情報の取得に失敗 %1").arg(pReply->errorString()).toStdString() << std::endl;
-        pReply->deleteLater();
+        // 地震情報のURLが記載されていない場合
+        std::cout << QString("地震情報のURLがありません").toStdString() << std::endl;
 
         return -1;
     }
+    else {
+        // <entry>タグが存在しない場合
+        std::cerr << QString("エラー : <entry>タグが存在しません").toStdString() << std::endl;
 
-    pReply->deleteLater();
-
-    return 0;
+        return -1;
+    }
 }
 
 
@@ -549,18 +520,13 @@ int Worker::SelectAlert_for_JMA(const QList<QPair<QString, QDateTime>> &entries)
 }
 
 
-// JMAから取得した地震情報のデータを取得する
+// 指定したURLから地震情報のデータを取得する (JMAおよびP2P地震情報)
 // 0  : 取得に成功した場合
 // 1  : 地震情報が存在しない場合 (HTTP 404, 410)
 // -1 : 取得に失敗した場合
 int Worker::DownloadContents(const QUrl &url)
 {
-    // レスポンス待機の設定
-    QEventLoop loop;
-    m_pEQManager = std::make_unique<QNetworkAccessManager>();
-    connect(m_pEQManager.get(), &QNetworkAccessManager::finished, &loop, &QEventLoop::quit);
-
-    // JMAへGETリクエストを送信
+    // GETリクエストを送信
     QNetworkRequest request(url);
 
     // タイムアウトを3[秒]に設定
@@ -569,6 +535,8 @@ int Worker::DownloadContents(const QUrl &url)
     auto pReply = m_pEQManager->get(request);
 
     // レスポンス待機
+    QEventLoop loop;
+    connect(pReply, &QNetworkReply::finished, &loop, &QEventLoop::quit);
     loop.exec();
 
     // レスポンスの確認
@@ -584,8 +552,13 @@ int Worker::DownloadContents(const QUrl &url)
     else {
         // 地震情報の取得に失敗した場合
         std::cerr << QString("エラー : 地震情報の取得に失敗 %1").arg(pReply->errorString()).toStdString() << std::endl;
-        auto error = pReply->error();
+        const auto error         = pReply->error();
+        const bool bNetworkError = HtmlFetcher::isNetworkError(pReply);
         pReply->deleteLater();
+
+        // ネットワーク層のエラーの場合は、接続キャッシュを破棄する
+        // 再利用しているHTTP/2の接続が片方向だけ切断された状態になると、以降の全てのリクエストが失敗し続けるためである
+        if (bNetworkError) m_pEQManager->clearConnectionCache();
 
         return error == QNetworkReply::ContentNotFoundError || error == QNetworkReply::ContentGoneError ? 1 : -1;
     }
@@ -626,44 +599,8 @@ int Worker::onEQDownloaded_for_P2P()
         }
     }
 
-    // レスポンス待機の設定
-    QEventLoop loop;
-    m_pEQManager = std::make_unique<QNetworkAccessManager>();
-    connect(m_pEQManager.get(), &QNetworkAccessManager::finished, &loop, &QEventLoop::quit);
-
-    // P2P地震情報へGETリクエストを送信
-    QUrl url(m_CommonData.EQInfoURL);
-    QNetworkRequest request(url);
-
-    // タイムアウトを3[秒]に設定
-    request.setTransferTimeout(3000);
-
-    auto pReply = m_pEQManager->get(request);
-
-    // レスポンス待機
-    loop.exec();
-
-    // レスポンスの確認
-    if (pReply->error() == QNetworkReply::NoError) {
-        // 正常に取得した場合
-        m_ReplyData = pReply->readAll();
-
-#ifdef _DEBUG
-        std::cout << m_ReplyData.constData() << std::endl;
-#endif
-
-    }
-    else {
-        // 地震情報の取得に失敗した場合
-        std::cerr << QString("エラー : 地震情報の取得に失敗 %1").arg(pReply->errorString()).toStdString() << std::endl;
-        pReply->deleteLater();
-
-        return -1;
-    }
-
-    pReply->deleteLater();
-
-    return 0;
+    // P2P地震情報から地震情報の取得
+    return DownloadContents(QUrl(m_CommonData.EQInfoURL)) ? -1 : 0;
 }
 
 
@@ -671,7 +608,9 @@ int Worker::onEQDownloaded_for_P2P()
 // 0  : 整形に成功した場合
 // 1  : 緊急地震速報(警報)の有効時間を超過している場合
 // 2  : 訓練・試験等、通常の電文ではない場合
-// -1 : 書き込みの対象外、または、整形に失敗した場合
+// 3  : 今後も書き込みの対象にならない場合 (発生した地震情報のみ)
+//      書き込み済み、10[分]を超過、または、設定した震度より小さい
+// -1 : 上記以外の書き込みの対象外、または、整形に失敗した場合 (次回の取得で再確認する)
 int Worker::FormattingData_for_JMA(bool bAlert)
 {
     if (bAlert) {
@@ -922,9 +861,10 @@ int Worker::FormattingData_for_JMA(bool bAlert)
 
                 /// ログファイルにある同じ地震IDの"ReportDateTime"キー (報告時刻) の日時が同じ場合は無視する
                 auto reportDateTime = headElement.firstChildElement("ReportDateTime").text();
-                if (!SearchInfoEQID(eventID, reportDateTime)) {
-                    /// "ReportDateTime"キーの日時が同じ場合
-                    return -1;
+                bool bLogged = false;
+                if (!SearchInfoEQID(eventID, reportDateTime, &bLogged)) {
+                    /// "ReportDateTime"キーの日時が同じ場合、または、ログファイルを確認できない場合
+                    return bLogged ? 3 : -1;
                 }
 
                 /// 現在時刻と比較して、発生した地震情報の最新情報が10[分]以内かどうかを確認
@@ -942,7 +882,8 @@ int Worker::FormattingData_for_JMA(bool bAlert)
                 if (!(diff >= 0 && diff <= 600)) {
                     /// 発生した地震情報において、600[秒](10[分])を超過している場合は無視する
                     std::cout << QString("発生した地震情報は10[分]を超過しているため無視します").toStdString() << std::endl;
-                    return -1;
+                    /// 報告時刻が未来の場合は、次回の取得で再確認する
+                    return diff < 0 ? -1 : 3;
                 }
 
                 /// 地震情報のヘッドラインを取得
@@ -1061,7 +1002,7 @@ int Worker::FormattingData_for_JMA(bool bAlert)
                         /// 1つでも閾値以上の地震が各地域で発生した場合は、発生した地震情報を取得
                         if (MaxScale < m_CommonData.InfoScale) {
                             std::cout << QString("発生した地震情報は、設定した震度より小さいため無視します").toStdString() << std::endl;
-                            return -1;
+                            return 3;
                         }
 
                         m_Info.m_MaxScale = ConvertScale(MaxScale);
@@ -1086,7 +1027,8 @@ int Worker::FormattingData_for_JMA(bool bAlert)
                                         QString cityName        = cityElement.firstChildElement("Name").text();
 
                                         // Cityタグ内の震度を取得する
-                                        int cityMaxInt   = ConvertJMAScale<int>(areaElement.firstChildElement("MaxInt").text());
+                                        // 震度が未入電の場合は、MaxIntタグが存在しないため"不明"になる
+                                        int cityMaxInt   = ConvertJMAScale<int>(cityElement.firstChildElement("MaxInt").text());
 
                                         POINT point = {.Addr   = cityName,
                                             .Pref   = prefName,
@@ -1626,12 +1568,13 @@ int Worker::FormattingThreadInfo()
 
         // スレッドの内容
         /// 地震情報のヘッドライン (JMA専用)
-        if (m_CommonData.iGetInfo == 0) {
-            m_ThreadInfo.message  = m_Info.m_Headline.isEmpty() ? QString("") : m_Info.m_Headline + "\n" + "\n";
+        m_ThreadInfo.message.clear();
+        if (m_CommonData.iGetInfo == 0 && !m_Info.m_Headline.isEmpty()) {
+            m_ThreadInfo.message += m_Info.m_Headline + "\n" + "\n";
         }
 
         /// 震源地
-        m_ThreadInfo.message  = m_Info.m_Name.isEmpty() ? QString("震源地 : 不明") + "\n" : QString("震源地 : %1").arg(m_Info.m_Name + "\n");
+        m_ThreadInfo.message += m_Info.m_Name.isEmpty() ? QString("震源地 : 不明") + "\n" : QString("震源地 : %1").arg(m_Info.m_Name + "\n");
 
         /// 震度
         m_ThreadInfo.message += maxscale.isEmpty() ? QString("最大震度情報なし") + "\n" : QString("最大%1").arg(maxscale + "\n");
@@ -1786,7 +1729,7 @@ int Worker::FormattingThreadInfo()
 // Yahoo天気・災害の地震情報一覧にアクセスして、震度分布の画像を検索・追記する
 int Worker::AddEQInfoImage(EQIMAGEINFO &EQImageInfo)
 {
-    Image EQImage(EQImageInfo);
+    Image EQImage(*m_pEQManager, EQImageInfo);
 
     // Yahoo天気・災害の地震情報一覧にアクセスして、該当する地震情報を取得
     if (EQImage.FetchUrl(true, false)) {
@@ -1810,9 +1753,191 @@ int Worker::AddEQInfoImage(EQIMAGEINFO &EQImageInfo)
 }
 
 
+// 送信した内容と掲示板の内容を比較できるように、文字参照を戻して空白を除く
+// bDatの場合は、datの本文のタグも除く
+// "!chtt"で始まる行は掲示板のコマンドのため表示されない可能性があるので除く
+static QString NormalizeBoardText(const QString &text, bool bDat)
+{
+    static const QRegularExpression lineBreak("<br\\s*/?>|\\n"),
+                                    tag("<[^>]*>"),
+                                    reference("&(#[xX][0-9a-fA-F]+|#[0-9]+|amp|lt|gt|quot|apos|nbsp);"),
+                                    space("\\s+", QRegularExpression::UseUnicodePropertiesOption);
+    static const QHash<QString, char32_t> names = {{"amp", U'&'}, {"lt", U'<'}, {"gt", U'>'},
+                                                   {"quot", U'"'}, {"apos", U'\''}, {"nbsp", U' '}};
+
+    QString joined;
+    const auto lines = text.split(lineBreak);
+    for (auto line : lines) {
+        if (bDat) line.remove(tag);
+        if (!line.trimmed().startsWith("!chtt")) joined += line;
+    }
+
+    QString result;
+    int     last = 0;
+    auto    it   = reference.globalMatch(joined);
+    while (it.hasNext()) {
+        const auto match = it.next();
+        const auto name  = match.captured(1);
+        const char32_t code = name.startsWith("#x", Qt::CaseInsensitive) ? name.mid(2).toUInt(nullptr, 16) :
+                              name.startsWith('#')                       ? name.mid(1).toUInt() :
+                                                                           names.value(name);
+        result += joined.mid(last, match.capturedStart() - last) + QString::fromUcs4(&code, 1);
+        last    = match.capturedEnd();
+    }
+    result += joined.mid(last);
+
+    return result.remove(space);
+}
+
+
+// 結果が不明の投稿が、掲示板に書き込まれているかどうかを確認する
+// HTMLの本文はブラウザ以外には別の文字列となるため、subject.txtとdatを使用する
+// 1  : 書き込まれている場合 (該当するスレッドのURLと番号を格納する)
+// 0  : 書き込まれていない場合 (一覧やdatが存在しない場合を含む)
+// -1 : 通信エラー、HTTPエラー (404と410を除く)、掲示板のファイルではない応答のため確認できない場合
+int Worker::FindPost(PENDINGPOST &post)
+{
+    const auto &sent = post.Sent;
+
+    // 掲示板の基点は、書き込み先URLの"/test/bbs.cgi"より前の部分
+    const QUrl requestURL(m_CommonData.RequestURL);
+    const auto path  = requestURL.path();
+    const auto board = requestURL.toString(QUrl::RemoveUserInfo | QUrl::RemovePath | QUrl::RemoveQuery | QUrl::RemoveFragment) +
+                       path.left(qMax(0, path.indexOf("/test/bbs.cgi")));
+
+    HtmlFetcher fetcher(*m_pEQManager);
+    QByteArray  data;
+    QStringList candidates;
+
+    if (post.bCreateThread) {
+        // スレッド一覧から、タイトルが前方一致するスレッドを候補とする (掲示板がタイトルの後ろに投稿者IDを付加するため)
+        const int iRet = fetcher.fetchData(QUrl(QString("%1/%2/subject.txt").arg(board, sent.bbs)), true, data);
+        if (iRet) return iRet == 1 ? 0 : -1;
+
+        // 障害時の案内等のHTMLが返された場合 (スレッドが無い掲示板の一覧は空)
+        if (!data.trimmed().isEmpty() && !data.contains(".dat<>")) return -1;
+
+        // スレッド番号は作成時刻のため、端末の時計のずれを考慮して、送信時刻の600[秒]前以降のスレッドのみ確認する
+        const auto oldest  = sent.time.toLongLong() - 600;
+        const auto subject = NormalizeBoardText(Poster::receivedText(sent.subject, sent.shiftjis), false);
+        const auto lines   = HtmlFetcher::decode(data, sent.shiftjis).split('\n');
+        for (const auto &line : lines) {
+            const int  separator = line.indexOf(".dat<>");
+            const auto number    = line.left(qMax(0, separator));
+            if (number.toLongLong() >= oldest && NormalizeBoardText(line.mid(separator + 6), false).startsWith(subject)) {
+                candidates << number;
+            }
+        }
+    }
+    else {
+        candidates << sent.key;
+    }
+
+    const auto message = NormalizeBoardText(Poster::receivedText(sent.message, sent.shiftjis), false);
+    for (const auto &number : std::as_const(candidates)) {
+        const int iRet = fetcher.fetchData(QUrl(QString("%1/%2/dat/%3.dat").arg(board, sent.bbs, number)), true, data);
+        if (iRet == 1 && !post.bCreateThread) continue;
+
+        // 一覧にあるスレッドのdatが存在しない場合は、反映が遅れている可能性があるため判断できない
+        if (iRet || !data.contains("<>")) return -1;
+
+        const auto lines = HtmlFetcher::decode(data, sent.shiftjis).split('\n');
+        for (const auto &line : lines) {
+            if (NormalizeBoardText(line.split("<>").value(3), true) == message) {
+                post.bPosted   = true;
+                post.ThreadNum = number;
+                post.ThreadURL = QString("%1/test/read.cgi/%2/%3/").arg(board, sent.bbs, number);
+                return 1;
+            }
+
+            // 新規作成したスレッドは、1レス目のみ比較する
+            if (post.bCreateThread) break;
+        }
+    }
+
+    return 0;
+}
+
+
+// 投稿を識別する値を取得する
+// 同じ地震情報でも書き込むスレッドは変わることがあるため、取り消し速報以外は書き込むスレッドを含めない
+QString Worker::PostID(int EQCode) const
+{
+    if (EQCode != 556) return QStringList{QString::number(EQCode), m_Info.m_ID, m_Info.m_ReportDateTime}.join('|');
+
+    // 取り消し速報は、URLと地震IDがスレッドへの書き込みのたびに変更されるため、イベントIDを使用する
+    // また、複数のスレッドに書き込むため、スレッド番号を含める
+    if (m_Alert.m_Cancelled) {
+        return QStringList{"cancel", m_Alert.m_EventID, m_Alert.m_ReportDateTime, m_ThreadInfo.key}.join('|');
+    }
+
+    // JMAの緊急地震速報は同じ地震の報が同じ地震IDとなるため、URLと報告時刻を含める
+    return QStringList{QString::number(EQCode), m_Alert.m_ID, m_Alert.m_URL, m_Alert.m_ReportDateTime}.join('|');
+}
+
+
+// 前回までの投稿が掲示板に書き込まれているかどうかを確認する
+// 1  : 書き込まれている場合 (送信した内容、新規作成したかどうか、スレッドの情報をセットする)
+// 0  : 前回までの投稿が無い場合、または、書き込まれていない場合
+// -1 : 確認できないため、投稿を保留する場合
+int Worker::CheckPendingPost(int EQCode, bool &bCreateThread)
+{
+    const auto it = m_PendingPosts.find(PostID(EQCode));
+    if (it == m_PendingPosts.end()) return 0;
+
+    if (!it->bPosted) {
+        // FindPostの待機中に他の処理は同じオブジェクトを変更しない (Workerは速報と地震情報で別のオブジェクトのため)
+        const auto iRet = FindPost(*it);
+        if (iRet == -1) {
+            std::cerr << QString("エラー : 投稿が書き込まれたかどうかを確認できないため、投稿を保留します").toStdString() << std::endl;
+        }
+        if (iRet != 1) return iRet;
+    }
+
+    const auto post = *it;
+    m_ThreadInfo    = post.Sent;
+    bCreateThread   = post.bCreateThread;
+
+    if (EQCode == 551) {
+        m_InfoLog.ThreadURL = post.ThreadURL;
+        m_InfoLog.ThreadNum = post.ThreadNum;
+    }
+
+    if (!bCreateThread) return 1;
+
+    // 取り消し速報の書き込みに必要なため、タイトルの抽出に失敗した場合もスレッドの情報を保存する
+    // (ログファイルに空または古いスレッドの情報を保存しないようにする)
+    if (EQCode == 556) {
+        m_AlertLog.ThreadURL = post.ThreadURL;
+        m_AlertLog.ThreadNum = post.ThreadNum;
+    }
+
+    // 新規作成したスレッドにアクセスしてタイトルを抽出
+    HtmlFetcher fetcher(*m_pEQManager);
+    if (fetcher.fetch(post.ThreadURL, true, m_CommonData.ExpiredXPath, m_ThreadInfo.shiftjis) == 0) {
+        // 新規作成したスレッドのタイトル抽出に成功した場合
+        if (EQCode == 556) {
+            m_AlertLog.Title    = fetcher.GetElement();
+        }
+        else if (EQCode == 551) {
+            m_InfoLog.Title     = fetcher.GetElement();
+        }
+    }
+    else if (EQCode == 551) {
+        // タイトルの抽出に失敗した場合は、送信したタイトルを保存する
+        // スレッドは作成済みのため、失敗扱いにはしない (重複してスレッドが作成されることを防ぐ)
+        m_InfoLog.Title = m_ThreadInfo.subject;
+    }
+
+    return 1;
+}
+
+
+// 掲示板に書き込む
+// 書き込んだ内容は、ログファイルに保存するまでm_PendingPostsに保持する
 int Worker::Post(int EQCode, bool bCreateThread)
 {
-    Poster poster(nullptr);
+    Poster poster(*m_pEQManager);
 
     // 掲示板のクッキーを取得
     if (poster.fetchCookies(QUrl(m_CommonData.RequestURL))) {
@@ -1820,47 +1945,36 @@ int Worker::Post(int EQCode, bool bCreateThread)
         return -1;
     }
 
+    PENDINGPOST post = {m_ThreadInfo, bCreateThread, false, m_InfoLog.ThreadURL, m_ThreadInfo.key};
+    post.Sent.time   = QString::number(GetEpocTime());
+
     // POSTデータの送信
-    if (bCreateThread) {
-        // スレッドを新規作成
-        // 緊急地震速報(警報)の場合、または、発生した地震情報において既存のスレッドが存在しない場合
-        if (poster.PostforCreateThread(QUrl(m_CommonData.RequestURL), m_ThreadInfo)) {
-            // スレッドの新規作成に失敗した場合、または、スレッドの書き込みに失敗した場合
-            return -1;
-        }
+    // 緊急地震速報(警報)の場合、または、発生した地震情報において既存のスレッドが存在しない場合は、スレッドを新規作成する
+    // 発生した地震情報において既存のスレッドが存在する場合、または、取り消し速報の場合は、既存のスレッドに書き込む
+    const int iRet = bCreateThread ? poster.PostforCreateThread(QUrl(m_CommonData.RequestURL), m_ThreadInfo)
+                                   : poster.PostforWriteThread(QUrl(m_CommonData.RequestURL), m_ThreadInfo);
 
-        // 新規作成したスレッドのURLとスレッド番号を取得
-        auto threadURL = poster.GetNewThreadURL();
-        auto threadNum = poster.GetNewThreadNum();
-
-        // 取り消し速報の書き込みに必要なため、タイトルの抽出に失敗した場合もスレッドの情報を保存する
-        if (EQCode == 556) {
-            m_AlertLog.ThreadURL = threadURL;
-            m_AlertLog.ThreadNum = threadNum;
-        }
-
-        // 新規作成したスレッドにアクセスしてタイトルを抽出
-        HtmlFetcher fetcher(nullptr);
-        if (fetcher.fetch(threadURL, true, m_CommonData.ExpiredXPath, m_ThreadInfo.shiftjis) == 0) {
-            // 新規作成したスレッドのタイトル抽出に成功した場合
-            if (EQCode == 556) {
-                m_AlertLog.Title    = fetcher.GetElement();
-            }
-            else if (EQCode == 551) {
-                m_InfoLog.Title     = fetcher.GetElement();
-                m_InfoLog.ThreadURL = threadURL;
-                m_InfoLog.ThreadNum = threadNum;
-            }
-        }
-
+    if (iRet == -1) {
+        // 掲示板が受理していない場合
+        m_PendingPosts.remove(PostID(EQCode));
+        return -1;
     }
-    else {
-        // 既存のスレッドに書き込む
-        // 発生した地震情報において既存のスレッドが存在する場合、または、取り消し速報の場合
-        if (poster.PostforWriteThread(QUrl(m_CommonData.RequestURL), m_ThreadInfo)) {
-            // スレッドの新規作成に失敗した場合、または、スレッドの書き込みに失敗した場合
-            return -1;
+
+    if (iRet == 0) {
+        post.bPosted = true;
+        if (bCreateThread) {
+            // 新規作成したスレッドのURLとスレッド番号を取得
+            post.ThreadURL = poster.GetNewThreadURL();
+            post.ThreadNum = poster.GetNewThreadNum();
         }
+    }
+    m_PendingPosts.insert(PostID(EQCode), post);
+
+    // 掲示板が受理したかどうか不明の場合は、すぐに確認する
+    // (ワンショットは次回の取得に状態が残らず、P2P地震情報の緊急地震速報は30[秒]で対象外となるため)
+    if (CheckPendingPost(EQCode, bCreateThread) != 1) {
+        std::cerr << QString("エラー : 投稿が書き込まれたことを確認できません").toStdString() << std::endl;
+        return -1;
     }
 
     return 0;
@@ -1884,63 +1998,42 @@ bool Worker::SearchAlertEQID(const QString &searchValue, QString *pLoggedID) con
     // ロックの解除とファイルの削除を保証 (RAIIパターンを使用)
     LockFileGuard guard(lockFile);
 
-    try {
-        // 緊急地震速報のログファイルを読み込む
-        QFile alertLogFile(m_CommonData.LogFile);
-        if (!alertLogFile.open(QIODevice::ReadOnly)) {
-            throw std::runtime_error(QString("エラー : 緊急地震速報のログファイルのオープンに失敗しました %1").arg(alertLogFile.errorString()).toStdString());
-        }
-
-        QJsonDocument jsonDoc = QJsonDocument::fromJson(alertLogFile.readAll());
-
-        // 緊急地震速報のログファイルを閉じる
-        alertLogFile.close();
-
-        if (jsonDoc.isNull()) {
-            throw std::runtime_error("エラー: 緊急地震速報のログファイルが不正です");
-        }
-
-        QJsonArray jsonArray = jsonDoc.array();
-        for (const QJsonValue &value : jsonArray) {
-            QJsonObject obj = value.toObject();
-            if (m_CommonData.iGetInfo == 0) {
-                // JMAから緊急地震速報 (警報) を取得している場合
-                if (obj["url"].toString() == searchValue) {
-                    // 書き込み済みの緊急地震速報 (警報) のデータが存在する場合
-#ifdef _DEBUG
-                    std::cout << QString("同じ緊急地震速報(警報)が存在するため、この地震情報を無視します : %1").arg(searchValue).toStdString() << std::endl;
-#endif
-                    if (pLoggedID != nullptr) *pLoggedID = obj["id"].toString();
-
-                    return false;
-                }
-            }
-            else {
-                // P2P地震情報から緊急地震速報 (警報) を取得している場合
-                if (obj["id"].toString() == searchValue) {
-                    // 書き込み済みの緊急地震速報 (警報) のデータが存在する場合
-#ifdef _DEBUG
-                    std::cout << QString("同じ地震IDが存在するため、この地震情報を無視します : %1").arg(searchValue).toStdString() << std::endl;
-#endif
-                    return false;
-                }
-            }
-        }
-
-#ifdef _DEBUG
-        std::cout << QString("同じ地震情報は存在しないため、緊急地震速報(警報)の取得を開始します").toStdString() << std::endl;
-        std::cout << QString("地震ID または テストファイルのパス : %1").arg(searchValue).toStdString() << std::endl;
-#endif
-
-    }
-    catch (const std::exception &ex) {
-        std::cerr << QString("エラー: %1").arg(ex.what()).toStdString() << std::endl;
+    QJsonArray jsonArray;
+    if (!JsonLog::readArray(m_CommonData.LogFile, jsonArray)) {
+        std::cerr << QString("エラー: 緊急地震速報のログファイルの読み込みに失敗しました").toStdString() << std::endl;
         return false;
     }
-    catch (...) {
-        std::cerr << QString("エラー: 予期しないエラーが発生しました (緊急地震速報 (警報))").toStdString() << std::endl;
-        return false;
+
+    for (const QJsonValue &value : jsonArray) {
+        QJsonObject obj = value.toObject();
+        if (m_CommonData.iGetInfo == 0) {
+            // JMAから緊急地震速報 (警報) を取得している場合
+            if (obj["url"].toString() == searchValue) {
+                // 書き込み済みの緊急地震速報 (警報) のデータが存在する場合
+#ifdef _DEBUG
+                std::cout << QString("同じ緊急地震速報(警報)が存在するため、この地震情報を無視します : %1").arg(searchValue).toStdString() << std::endl;
+#endif
+                if (pLoggedID != nullptr) *pLoggedID = obj["id"].toString();
+
+                return false;
+            }
+        }
+        else {
+            // P2P地震情報から緊急地震速報 (警報) を取得している場合
+            if (obj["id"].toString() == searchValue) {
+                // 書き込み済みの緊急地震速報 (警報) のデータが存在する場合
+#ifdef _DEBUG
+                std::cout << QString("同じ地震IDが存在するため、この地震情報を無視します : %1").arg(searchValue).toStdString() << std::endl;
+#endif
+                return false;
+            }
+        }
     }
+
+#ifdef _DEBUG
+    std::cout << QString("同じ地震情報は存在しないため、緊急地震速報(警報)の取得を開始します").toStdString() << std::endl;
+    std::cout << QString("地震ID または テストファイルのパス : %1").arg(searchValue).toStdString() << std::endl;
+#endif
 
     // guardのデストラクタが呼ばれてロックが解除される
     // 可能であればロックファイルが削除される
@@ -1971,59 +2064,33 @@ bool Worker::SearchAlertEQIDByEventID(const QString &eventId)
     // ロックの解除とファイルの削除を保証 (RAIIパターンを使用)
     LockFileGuard guard(lockFile);
 
-    try {
-        // 緊急地震速報(警報)のログファイルを開く
-        QFile alertLogFile(m_CommonData.LogFile);
-        if (!alertLogFile.open(QIODevice::ReadOnly)) {
-            std::cerr << QString("エラー: 緊急地震速報(警報)のログファイルのオープンに失敗しました %1").arg(alertLogFile.errorString()).toStdString() << std::endl;
-            return false;
-        }
-
-        // JSONデータを読み込む
-        QByteArray jsonData = alertLogFile.readAll();
-        QJsonDocument jsonDoc = QJsonDocument::fromJson(jsonData);
-
-        // ログファイルを閉じる
-        alertLogFile.close();
-
-        if (jsonDoc.isNull()) {
-            std::cerr << QString("エラー: 緊急地震速報(警報)のログファイルが不正です").toStdString() << std::endl;
-            return false;
-        }
-
-        // JSON配列を取得
-        QJsonArray jsonArray = jsonDoc.array();
-
-        // 緊急地震速報 (警報) は常に新規スレッドを作成するため、同じスレッドが複数回記録されている場合は、
-        // 取り消し速報を書き込み済みである
-        QSet<QString> foundKeys;
-        for (const QJsonValue &value : qAsConst(jsonArray)) {
-            QJsonObject obj = value.toObject();
-            auto        key = obj["threadkey"].toString();
-            if (obj["eventid"].toString() != eventId || key.isEmpty()) continue;
-
-            if (foundKeys.contains(key)) {
-                m_CancelTargets.erase(std::remove_if(m_CancelTargets.begin(), m_CancelTargets.end(),
-                                                     [&key](const ALERTLOG &log) { return log.ThreadNum == key; }),
-                                      m_CancelTargets.end());
-                continue;
-            }
-            foundKeys.insert(key);
-
-            ALERTLOG log;
-            log.Title     = obj["threadtitle"].toString();
-            log.ThreadURL = obj["threadurl"].toString();
-            log.ThreadNum = key;
-            m_CancelTargets.append(log);
-        }
-    }
-    catch (const std::exception &ex) {
-        std::cerr << QString("エラー: %1").arg(ex.what()).toStdString() << std::endl;
+    QJsonArray jsonArray;
+    if (!JsonLog::readArray(m_CommonData.LogFile, jsonArray)) {
+        std::cerr << QString("エラー: 緊急地震速報(警報)のログファイルの読み込みに失敗しました").toStdString() << std::endl;
         return false;
     }
-    catch (...) {
-        std::cerr << QString("エラー: 予期しないエラーが発生しました (緊急地震速報(警報) イベントID検索)").toStdString() << std::endl;
-        return false;
+
+    // 緊急地震速報 (警報) は常に新規スレッドを作成するため、同じスレッドが複数回記録されている場合は、
+    // 取り消し速報を書き込み済みである
+    QSet<QString> foundKeys;
+    for (const QJsonValue &value : qAsConst(jsonArray)) {
+        QJsonObject obj = value.toObject();
+        auto        key = obj["threadkey"].toString();
+        if (obj["eventid"].toString() != eventId || key.isEmpty()) continue;
+
+        if (foundKeys.contains(key)) {
+            m_CancelTargets.erase(std::remove_if(m_CancelTargets.begin(), m_CancelTargets.end(),
+                                                 [&key](const ALERTLOG &log) { return log.ThreadNum == key; }),
+                                  m_CancelTargets.end());
+            continue;
+        }
+        foundKeys.insert(key);
+
+        ALERTLOG log;
+        log.Title     = obj["threadtitle"].toString();
+        log.ThreadURL = obj["threadurl"].toString();
+        log.ThreadNum = key;
+        m_CancelTargets.append(log);
     }
 
     // guardのデストラクタが呼ばれてロックが解除される
@@ -2046,31 +2113,12 @@ bool Worker::SearchInfoEQID(const QString &ID) const
     // ロックの解除とファイルの削除を保証 (RAIIパターンを使用)
     LockFileGuard guard(lockFile);
 
-    // ログファイルを読み込む
-    QFile File(m_CommonData.LogFile);
-    if (!File.open(QIODevice::ReadOnly | QIODevice::Text)) {
-        std::cerr << QString("エラー : 地震情報のログファイルのオープンに失敗しました %1").arg(File.errorString()).toStdString() << std::endl;
+    QJsonArray jsonArray;
+    if (!JsonLog::readArray(m_CommonData.LogFile, jsonArray)) {
+        std::cerr << QString("エラー : 地震情報のログファイルの読み込みに失敗しました").toStdString() << std::endl;
         return false;
     }
 
-    QJsonParseError parseError;
-    const auto document = QJsonDocument::fromJson(File.readAll(), &parseError);
-    if (parseError.error != QJsonParseError::NoError) {
-        if (File.isOpen()) File.close();
-        std::cerr << QString("エラー: 地震情報のログファイルの読み込みに失敗しました %1").arg(parseError.errorString()).toStdString() << std::endl;
-
-        return false;
-    }
-
-    // ファイルを閉じる
-    File.close();
-
-    if (!document.isArray()) {
-        std::cerr << QString("エラー : 地震情報のログファイルの値が不正です").toStdString() << std::endl;
-        return false;
-    }
-
-    const auto jsonArray = document.array();
     const bool idExists = std::any_of(jsonArray.begin(), jsonArray.end(), [&ID](const auto &value) {
         const auto idArray = value.toObject()["id"].toArray();
         return std::any_of(idArray.begin(), idArray.end(), [&ID](const auto &idValue) {
@@ -2096,7 +2144,8 @@ bool Worker::SearchInfoEQID(const QString &ID) const
 
 
 // 地震情報のログファイルから同じ地震IDの"ReportDateTime"キーの日時が存在するかどうかを確認する
-bool Worker::SearchInfoEQID(const QString &ID, const QString &reportDateTime) const
+// 同じ日時が記録されている場合は、pLoggedにtrueを格納する (ログファイルを確認できない場合と区別するため)
+bool Worker::SearchInfoEQID(const QString &ID, const QString &reportDateTime, bool *pLogged) const
 {
     QFileInfo infoLogFileInfo(m_CommonData.LogFile);
     QString   lockFilePath = infoLogFileInfo.dir().filePath(infoLogFileInfo.baseName() + ".lock");
@@ -2111,26 +2160,12 @@ bool Worker::SearchInfoEQID(const QString &ID, const QString &reportDateTime) co
     // ロックの解除とファイルの削除を保証 (RAIIパターンを使用)
     LockFileGuard guard(lockFile);
 
-    // ログファイルを読み込む
-    QFile File(m_CommonData.LogFile);
-    if (!File.open(QIODevice::ReadOnly | QIODevice::Text)) {
-        std::cerr << QString("エラー : 地震情報のログファイルのオープンに失敗しました %1").arg(File.errorString()).toStdString() << std::endl;
+    QJsonArray jsonArray;
+    if (!JsonLog::readArray(m_CommonData.LogFile, jsonArray)) {
+        std::cerr << QString("エラー : 地震情報のログファイルの読み込みに失敗しました").toStdString() << std::endl;
         return false;
     }
 
-    QJsonParseError parseError;
-    const auto document = QJsonDocument::fromJson(File.readAll(), &parseError);
-    if (parseError.error != QJsonParseError::NoError) {
-        std::cerr << QString("エラー : 地震情報のログファイルの読み込みに失敗しました %1").arg(parseError.errorString()).toStdString() << std::endl;
-        return false;
-    }
-
-    if (!document.isArray()) {
-        std::cerr << QString("エラー : 地震情報のログファイルの値が不正です").toStdString() << std::endl;
-        return false;
-    }
-
-    const auto jsonArray = document.array();
     for (const auto &value : jsonArray) {
         const auto obj = value.toObject();
         const auto idArray = obj["id"].toArray();
@@ -2144,6 +2179,8 @@ bool Worker::SearchInfoEQID(const QString &ID, const QString &reportDateTime) co
 #ifdef _DEBUG
                 std::cerr << QString("同じ地震IDに同じ\"reportdatetime\"キーの値が存在するため、この地震情報を無視します: %1").arg(ID).toStdString();
 #endif
+                if (pLogged != nullptr) *pLogged = true;
+
                 return false;
             }
         }
@@ -2160,113 +2197,108 @@ bool Worker::SearchInfoEQID(const QString &ID, const QString &reportDateTime) co
 
 
 // 地震情報のログファイルから同じ震源地のオブジェクトを取得する
-bool Worker::GetExistObject(const QString &hypo)
+// 1  : 存在する場合
+// 0  : 存在しない場合
+// -1 : ログファイルを読み込めない場合
+int Worker::GetExistObject(const QString &hypo)
 {
-    // 地震情報のログファイルを開く
-    QFile File(m_CommonData.LogFile);
-    if (!File.open(QIODevice::ReadOnly)) {
-        std::cerr << QString("エラー : 発生した地震情報のログファイルのオープンに失敗 %1").arg(File.errorString()).toStdString() << std::endl;
-        return false;
+    QFileInfo infoLogFileInfo(m_CommonData.LogFile);
+    QString   lockFilePath = infoLogFileInfo.dir().filePath(infoLogFileInfo.baseName() + ".lock");
+    QLockFile lockFile(lockFilePath);
+
+    // 最大30秒の間に、システムは繰り返しロックの取得を試みる
+    if (!lockFile.tryLock(30000)) {
+        std::cerr << QString("エラー: 30秒以内にログファイルのロックの取得に失敗しました").toStdString() << std::endl;
+        return -1;
     }
 
-    try {
-        // 地震情報のログファイルを読み込む
-        auto document = QJsonDocument::fromJson(File.readAll());
+    // ロックの解除とファイルの削除を保証 (RAIIパターンを使用)
+    LockFileGuard guard(lockFile);
 
-        // ファイルを閉じる
-        File.close();
+    QJsonArray jsonArray;
+    if (!JsonLog::readArray(m_CommonData.LogFile, jsonArray)) {
+        std::cerr << QString("エラー : 発生した地震情報のログファイルの読み込みに失敗しました").toStdString() << std::endl;
+        return -1;
+    }
 
-        // 地震情報のログファイルから同じ震源地のオブジェクトが存在するかどうかを検索する
-        auto jsonArray = document.array();
-        for (const auto &value : jsonArray) {
-            auto obj    = value.toObject();
-            auto hypocentre = obj["hypocentre"].toString();
+    for (const auto &value : jsonArray) {
+        auto obj        = value.toObject();
+        auto hypocentre = obj["hypocentre"].toString();
 
-            // 同じ震源地かどうかを確認
-            if (hypocentre.compare(hypo, Qt::CaseSensitive) == 0) {
-                // 同じ震源地が存在する場合
-                auto idArray = obj["id"].toArray();
-                for(const auto &id : idArray) {
-                    if(id.isString()) {
-                        m_InfoLog.IDs.append(id.toString());
-                    }
+        if (hypocentre.compare(hypo, Qt::CaseSensitive) == 0) {
+            auto idArray = obj["id"].toArray();
+            for (const auto &id : idArray) {
+                if (id.isString()) {
+                    m_InfoLog.IDs.append(id.toString());
                 }
-                m_InfoLog.Hypocenter  = obj["hypocentre"].toString();
-                m_InfoLog.Title       = obj["title"].toString();
-                m_InfoLog.ThreadURL   = obj["url"].toString();
-                m_InfoLog.ThreadNum   = obj["thread"].toString();
-                m_InfoLog.Date        = obj["date"].toString();
-
-                return true;
             }
+            m_InfoLog.Hypocenter = obj["hypocentre"].toString();
+            m_InfoLog.Title      = obj["title"].toString();
+            m_InfoLog.ThreadURL  = obj["url"].toString();
+            m_InfoLog.ThreadNum  = obj["thread"].toString();
+            m_InfoLog.Date       = obj["date"].toString();
+
+            return 1;
         }
     }
-    catch (QException &ex) {
-        std::cerr << QString("エラー : 発生した地震情報のログファイルの読み込みに失敗").toStdString() << std::endl;
-        if (File.isOpen()) File.close();
-    }
 
-    return false;
+    return 0;
 }
 
 
 // 地震情報のログファイルから最も震度の大きい都道府県名のオブジェクトを取得する
-bool Worker::GetExistObject()
+// 戻り値は、上記のメソッドと同様
+int Worker::GetExistObject()
 {
-    // 地震情報のログファイルを開く
-    QFile File(m_CommonData.LogFile);
-    if (!File.open(QIODevice::ReadOnly)) {
-        std::cerr << QString("エラー : 発生した地震情報のログファイルのオープンに失敗 %1").arg(File.errorString()).toStdString() << std::endl;
-        return false;
+    QFileInfo infoLogFileInfo(m_CommonData.LogFile);
+    QString   lockFilePath = infoLogFileInfo.dir().filePath(infoLogFileInfo.baseName() + ".lock");
+    QLockFile lockFile(lockFilePath);
+
+    // 最大30秒の間に、システムは繰り返しロックの取得を試みる
+    if (!lockFile.tryLock(30000)) {
+        std::cerr << QString("エラー: 30秒以内にログファイルのロックの取得に失敗しました").toStdString() << std::endl;
+        return -1;
     }
 
-    try {
-        // 地震情報のログファイルを読み込む
-        auto document = QJsonDocument::fromJson(File.readAll());
+    // ロックの解除とファイルの削除を保証 (RAIIパターンを使用)
+    LockFileGuard guard(lockFile);
 
-        // ファイルを閉じる
-        File.close();
+    QJsonArray jsonArray;
+    if (!JsonLog::readArray(m_CommonData.LogFile, jsonArray)) {
+        std::cerr << QString("エラー : 発生した地震情報のログファイルの読み込みに失敗しました").toStdString() << std::endl;
+        return -1;
+    }
 
-        // 地震情報のログファイルから同じ都道府県のオブジェクトが存在するかどうかを検索する
-        auto jsonArray = document.array();
-        for (const auto &value : jsonArray) {
-            auto obj    = value.toObject();
+    for (const auto &value : jsonArray) {
+        auto obj = value.toObject();
 
-            // ログファイルから最も震度の大きい都道府県名を取得
-            auto        prefs           = obj["prefs"].toString("");
-            QStringList LogMaxIntPrefs  = {};
-            if (!prefs.isEmpty()) {
-                LogMaxIntPrefs = prefs.split(",");
+        auto        prefs          = obj["prefs"].toString("");
+        QStringList LogMaxIntPrefs = {};
+        if (!prefs.isEmpty()) {
+            LogMaxIntPrefs = prefs.split(",");
 
-                for (auto &MaxIntPref : m_Info.m_MaxIntPrefs) {
-                    // 同じ都道府県かどうかを確認
-                    if (LogMaxIntPrefs.contains(MaxIntPref)) {
-                        // 同じ都道府県が存在する場合
-                        auto idArray = obj["id"].toArray();
-                        for (const auto &id : idArray) {
-                            if (id.isString()) {
-                                m_InfoLog.IDs.append(id.toString());
-                            }
+            for (auto &MaxIntPref : m_Info.m_MaxIntPrefs) {
+                if (LogMaxIntPrefs.contains(MaxIntPref)) {
+                    auto idArray = obj["id"].toArray();
+                    for (const auto &id : idArray) {
+                        if (id.isString()) {
+                            m_InfoLog.IDs.append(id.toString());
                         }
-                        m_InfoLog.Hypocenter  = obj["hypocentre"].toString();
-                        m_InfoLog.MaxIntPrefs = obj["prefs"].toString("").split(",");
-                        m_InfoLog.Title       = obj["title"].toString();
-                        m_InfoLog.ThreadURL   = obj["url"].toString();
-                        m_InfoLog.ThreadNum   = obj["thread"].toString();
-                        m_InfoLog.Date        = obj["date"].toString();
-
-                        return true;
                     }
+                    m_InfoLog.Hypocenter  = obj["hypocentre"].toString();
+                    m_InfoLog.MaxIntPrefs = obj["prefs"].toString("").split(",");
+                    m_InfoLog.Title       = obj["title"].toString();
+                    m_InfoLog.ThreadURL   = obj["url"].toString();
+                    m_InfoLog.ThreadNum   = obj["thread"].toString();
+                    m_InfoLog.Date        = obj["date"].toString();
+
+                    return 1;
                 }
             }
         }
     }
-    catch (QException &ex) {
-        std::cerr << QString("エラー : 発生した地震情報のログファイルの読み込みに失敗").toStdString() << std::endl;
-        if (File.isOpen()) File.close();
-    }
 
-    return false;
+    return 0;
 }
 
 
@@ -2274,6 +2306,9 @@ bool Worker::GetExistObject()
 QStringList Worker::GetMaxIntPrefs()
 {
     QStringList prefs = {};
+
+    // 観測点の情報が無い場合
+    if (m_Info.m_Points.isEmpty()) return prefs;
 
     auto maxScale = m_Info.m_Points[0].Scale;
     for (auto &point : m_Info.m_Points) {
@@ -2383,20 +2418,30 @@ T Worker::ConvertJMAScale(const QString &strScale)
 
 // 過去に作成したスレッドが生存しているかどうかを確認する
 // HTMLの<head>タグ内の<title>タグを確認することにより判断する
-bool Worker::isExistThread(const QUrl &url, const QString &title)
+// 1  : 生存している場合
+// 0  : 生存していない場合 (新規スレッドを作成する)
+// -1 : 掲示板と通信できないため判断できない場合 (書き込みを保留する)
+int Worker::isExistThread(const QUrl &url, const QString &title)
 {
     // 過去に作成したスレッドから<title>タグをXPathを使用して抽出する
-    HtmlFetcher fetcher(this);
+    HtmlFetcher fetcher(*m_pEQManager, this);
     auto iRet = fetcher.fetch(url, true, m_CommonData.ExpiredXPath, m_ThreadInfo.shiftjis);
-    if (iRet == -1) {
+    const QUrl requestURL(m_CommonData.RequestURL);
+    if (iRet == -2 && url.scheme() == requestURL.scheme() && url.authority() == requestURL.authority()) {
+        // 書き込み先と同じサーバと通信できない場合
+        // サーバが異なる場合は、掲示板が移転した可能性があるため保留しない (保留し続けると書き込めなくなる)
+        std::cerr << QString("エラー : スレッドの生存確認に失敗\n書き込みを保留して、次回の取得で再確認します").toStdString() << std::endl;
+        return -1;
+    }
+    else if (iRet < 0) {
         // <title>タグの取得に失敗した場合
         std::cerr << QString("エラー : スレッドの生存確認に失敗\n新規スレッドを作成します").toStdString() << std::endl;
-        return false;
+        return 0;
     }
     else if (iRet == 1) {
         // スレッドが生存していない(落ちている)場合
         std::cout << QString("スレッドが落ちているため、新規スレッドを作成します").toStdString() << std::endl;
-        return false;
+        return 0;
     }
 
     // ログファイルに保存しているスレッドタイトルと同じスレッドタイトルか存在するかどうかを確認する
@@ -2419,10 +2464,10 @@ bool Worker::isExistThread(const QUrl &url, const QString &title)
 
     if (ExistThread.compare(title, Qt::CaseSensitive) == 0) {
         // 既存のスレッドが生存している場合
-        return true;
+        return 1;
     }
 
-    return false;
+    return 0;
 }
 
 
@@ -2434,7 +2479,7 @@ bool Worker::isExistThread(const QUrl &url, const QString &title)
 int Worker::CompareThreadTitle(const QUrl &url, const QString &title)
 {
     // 過去に作成したスレッドから<title>タグをXPathを使用して抽出する
-    HtmlFetcher fetcher(this);
+    HtmlFetcher fetcher(*m_pEQManager, this);
     if (fetcher.fetch(url, true, m_CommonData.ExpiredXPath, m_ThreadInfo.shiftjis)) {
         // <title>タグの取得に失敗した場合
         return -1;
@@ -2474,7 +2519,7 @@ int Worker::CompareThreadTitle(const QUrl &url, const QString &title)
 // 書き込むスレッドのレス数が上限に達しているかどうかを確認
 int Worker::CheckLastThreadNum()
 {
-    HtmlFetcher fetcher(this);
+    HtmlFetcher fetcher(*m_pEQManager, this);
     if (fetcher.fetchLastThreadNum(QUrl(m_InfoLog.ThreadURL), false, m_CommonData.ThreadNumXPath, XML_TEXT_NODE)) {
         /// 最後尾のレス番号の取得に失敗した場合
         return -1;
@@ -2500,32 +2545,25 @@ int Worker::CheckLastThreadNum()
 // ログファイルから生存していないスレッド情報を削除する
 int Worker::DeleteObject(const QString &hypo) const
 {
-    // ログファイルを開く
-    QFile File(m_CommonData.LogFile);
-    if (!File.open(QIODevice::ReadOnly)) {
-        std::cerr << QString("エラー : 発生した地震情報のログファイルのオープンに失敗 %1").arg(File.errorString()).toStdString() << std::endl;
+    QFileInfo infoLogFileInfo(m_CommonData.LogFile);
+    QString   lockFilePath = infoLogFileInfo.dir().filePath(infoLogFileInfo.baseName() + ".lock");
+    QLockFile lockFile(lockFilePath);
+
+    // 最大30秒の間に、システムは繰り返しロックの取得を試みる
+    if (!lockFile.tryLock(30000)) {
+        std::cerr << QString("エラー: 30秒以内にログファイルのロックの取得に失敗しました").toStdString() << std::endl;
         return -1;
     }
 
-    // ログファイルの読み込み
-    QJsonDocument document;
-    try {
-        document = QJsonDocument::fromJson(File.readAll());
-        File.close();
-    }
-    catch (QException &ex) {
-        std::cerr << QString("エラー : 地震情報のログファイルの読み込みに失敗しました %1").arg(ex.what()).toStdString() << std::endl;
-        if (File.isOpen()) File.close();
+    // ロックの解除とファイルの削除を保証 (RAIIパターンを使用)
+    LockFileGuard guard(lockFile);
 
+    QJsonArray jsonInArray;
+    if (!JsonLog::readArray(m_CommonData.LogFile, jsonInArray)) {
+        std::cerr << QString("エラー : 発生した地震情報のログファイルの読み込みに失敗しました").toStdString() << std::endl;
         return -1;
     }
 
-    if (!document.isArray()) {
-        std::cerr << QString("エラー : 地震情報のログファイルの値が不正です").toStdString() << std::endl;
-        return -1;
-    }
-
-    QJsonArray jsonInArray = document.array();
     QJsonArray jsonOutArray = {};
 
     // 生存していないスレッド情報を削除
@@ -2536,23 +2574,8 @@ int Worker::DeleteObject(const QString &hypo) const
         }
     }
 
-    QJsonDocument outputDoc(jsonOutArray);
-
-    // ログファイルを開く
-    if (!File.open(QIODevice::WriteOnly)) {
-        std::cerr << QString("エラー : 発生した地震情報のログファイルのオープンに失敗 %1").arg(File.errorString()).toStdString() << std::endl;
-        return -1;
-    }
-
-    // ログファイルの更新
-    try {
-        File.write(outputDoc.toJson());
-        File.close();
-    }
-    catch (QException &ex) {
-        std::cerr << QString("エラー : 発生した地震情報のログファイルの更新に失敗").toStdString() << std::endl;
-        if (File.isOpen()) File.close();
-
+    if (!JsonLog::writeArray(m_CommonData.LogFile, jsonOutArray)) {
+        std::cerr << QString("エラー : 発生した地震情報のログファイルの更新に失敗しました").toStdString() << std::endl;
         return -1;
     }
 
@@ -2563,32 +2586,25 @@ int Worker::DeleteObject(const QString &hypo) const
 // ログファイルから生存していないスレッド情報を削除する
 int Worker::DeleteObject(const QStringList &prefs) const
 {
-    // ログファイルを開く
-    QFile File(m_CommonData.LogFile);
-    if (!File.open(QIODevice::ReadOnly)) {
-        std::cerr << QString("エラー : 発生した地震情報のログファイルのオープンに失敗 %1").arg(File.errorString()).toStdString() << std::endl;
+    QFileInfo infoLogFileInfo(m_CommonData.LogFile);
+    QString   lockFilePath = infoLogFileInfo.dir().filePath(infoLogFileInfo.baseName() + ".lock");
+    QLockFile lockFile(lockFilePath);
+
+    // 最大30秒の間に、システムは繰り返しロックの取得を試みる
+    if (!lockFile.tryLock(30000)) {
+        std::cerr << QString("エラー: 30秒以内にログファイルのロックの取得に失敗しました").toStdString() << std::endl;
         return -1;
     }
 
-    // ログファイルの読み込み
-    QJsonDocument document;
-    try {
-        document = QJsonDocument::fromJson(File.readAll());
-        File.close();
-    }
-    catch (QException &ex) {
-        std::cerr << QString("エラー : 地震情報のログファイルの読み込みに失敗しました %1").arg(ex.what()).toStdString() << std::endl;
-        if (File.isOpen()) File.close();
+    // ロックの解除とファイルの削除を保証 (RAIIパターンを使用)
+    LockFileGuard guard(lockFile);
 
+    QJsonArray jsonInArray;
+    if (!JsonLog::readArray(m_CommonData.LogFile, jsonInArray)) {
+        std::cerr << QString("エラー : 発生した地震情報のログファイルの読み込みに失敗しました").toStdString() << std::endl;
         return -1;
     }
 
-    if (!document.isArray()) {
-        std::cerr << QString("エラー : 地震情報のログファイルの値が不正です").toStdString() << std::endl;
-        return -1;
-    }
-
-    QJsonArray jsonInArray = document.array();
     QJsonArray jsonOutArray = {};
 
     // 生存していないスレッド情報を削除
@@ -2617,23 +2633,8 @@ int Worker::DeleteObject(const QStringList &prefs) const
         }
     }
 
-    QJsonDocument outputDoc(jsonOutArray);
-
-    // ログファイルを開く
-    if (!File.open(QIODevice::WriteOnly)) {
-        std::cerr << QString("エラー : 発生した地震情報のログファイルのオープンに失敗 %1").arg(File.errorString()).toStdString() << std::endl;
-        return -1;
-    }
-
-    // ログファイルの更新
-    try {
-        File.write(outputDoc.toJson());
-        File.close();
-    }
-    catch (QException &ex) {
-        std::cerr << QString("エラー : 発生した地震情報のログファイルの更新に失敗").toStdString() << std::endl;
-        if (File.isOpen()) File.close();
-
+    if (!JsonLog::writeArray(m_CommonData.LogFile, jsonOutArray)) {
+        std::cerr << QString("エラー : 発生した地震情報のログファイルの更新に失敗しました").toStdString() << std::endl;
         return -1;
     }
 
@@ -2867,55 +2868,28 @@ int EarthQuakeAlert::AddLog(const QString &fileName, ALERTLOG &alertLog)
     // ロックの解除とファイルの削除を保証 (RAIIパターンを使用)
     LockFileGuard guard(lockFile);
 
-    // 緊急地震速報(警報)の情報を追加
-    try {
-        // 緊急地震速報(警報)のログファイルを開く
-        QFile File(fileName);
-        if (!File.open(QIODevice::ReadWrite)) {
-            throw QString("エラー : 緊急地震速報(警報)のログファイルのオープンに失敗 %1").arg(File.errorString()).toStdString();
-        }
-
-        // 緊急地震速報(警報)のログファイルを読み込む
-        QByteArray jsonData = File.readAll();
-        QJsonDocument doc = QJsonDocument::fromJson(jsonData);
-
-        if (!doc.isArray()) {
-            throw std::runtime_error("緊急地震速報(警報)のログファイルがJSON配列ではありません");
-        }
-
-        QJsonArray jsonArray = doc.array();
-
-        // 新しい地震オブジェクトを作成
-        QJsonObject newObj;
-        newObj["id"]             = m_ID;                // 地震ID
-        newObj["eventid"]        = m_EventID;           // イベントID
-        newObj["reportdatetime"] = m_ReportDateTime;    // 緊急地震速報の報告時刻
-        newObj["url"]            = m_URL;               // 緊急地震速報(警報)のURL
-        newObj["threadtitle"]    = alertLog.Title;      // スレッドのタイトル
-        newObj["threadkey"]      = alertLog.ThreadNum;  // スレッドのキー
-        newObj["threadurl"]      = alertLog.ThreadURL;  // スレッドのURL
-
-        // 新しいオブジェクトをJSONデータに追加
-        jsonArray.append(newObj);
-        doc.setArray(jsonArray);
-
-        // 更新したJSONデータを緊急地震速報(警報)のログファイルに書き込む
-        File.seek(0);    // ファイルの先頭に移動
-        File.resize(0);  // ファイルをクリア
-
-        if (File.write(doc.toJson()) == -1) {
-            throw std::runtime_error("緊急地震速報(警報)のログファイルの書き込みに失敗しました");
-        }
-
-        // ファイルを閉じる
-        File.close();
-    }
-    catch (const std::runtime_error &ex) {
-        std::cerr << QString("エラー : 緊急地震速報(警報)のログファイルの更新に失敗しました %1").arg(ex.what()).toStdString() << std::endl;
+    QJsonArray jsonArray;
+    if (!JsonLog::readArray(fileName, jsonArray)) {
+        std::cerr << QString("エラー : 緊急地震速報(警報)のログファイルの読み込みに失敗しました").toStdString() << std::endl;
         return -1;
     }
-    catch (const std::exception &ex) {
-        std::cerr << QString("エラー : 予期せぬエラーが発生しました %1").arg(ex.what()).toStdString() << std::endl;
+
+    // 新しい地震オブジェクトを作成
+    QJsonObject newObj;
+    newObj["id"]             = m_ID;                // 地震ID
+    newObj["eventid"]        = m_EventID;           // イベントID
+    newObj["reportdatetime"] = m_ReportDateTime;    // 緊急地震速報の報告時刻
+    newObj["url"]            = m_URL;               // 緊急地震速報(警報)のURL
+    newObj["threadtitle"]    = alertLog.Title;      // スレッドのタイトル
+    newObj["threadkey"]      = alertLog.ThreadNum;  // スレッドのキー
+    newObj["threadurl"]      = alertLog.ThreadURL;  // スレッドのURL
+
+    // 新しいオブジェクトをJSONデータに追加
+    jsonArray.append(newObj);
+
+    // 更新したJSONデータを緊急地震速報(警報)のログファイルに書き込む
+    if (!JsonLog::writeArray(fileName, jsonArray)) {
+        std::cerr << QString("エラー : 緊急地震速報(警報)のログファイルの更新に失敗しました").toStdString() << std::endl;
         return -1;
     }
 
@@ -3012,57 +2986,29 @@ int EarthQuakeInfo::AddInfo(const QString &fileName, const QString &title, const
     // ロックの解除とファイルの削除を保証 (RAIIパターンを使用)
     LockFileGuard guard(lockFile);
 
-    // 地震情報の更新
-    QFile File(fileName);
-    if (!File.open(QIODevice::ReadOnly | QIODevice::Text)) {
-        std::cerr << QString("エラー : 地震情報のログファイルのオープンに失敗 %1").arg(File.errorString()).toStdString() << std::endl;
+    QJsonArray jsonArray;
+    if (!JsonLog::readArray(fileName, jsonArray)) {
+        std::cerr << QString("エラー : 地震情報のログファイルの読み込みに失敗しました").toStdString() << std::endl;
         return -1;
     }
 
-    try {
-        // ログファイルの読み込み
-        auto byaryJson = File.readAll();
-        File.close();
+    // 新しいJSONオブジェクトを作成する
+    QJsonObject newObject;
+    newObject["id"]         = QJsonArray({m_ID});       // 発生した地震情報の地震ID
+    newObject["hypocentre"] = m_Name;                   // 発生した地震情報の震源地
+    newObject["prefs"]      = m_MaxIntPrefs.join(",");  // 発生した地震情報の最も震度の大きい都道府県
+    newObject["title"]      = title;                    // 新規作成したスレッドのタイトル
+    newObject["url"]        = url;                      // 新規作成したスレッドのURL
+    newObject["thread"]     = thread;                   // 新規作成したスレッド番号
+    newObject["date"]       = m_Time;                   // 発生した地震情報の日時
+    newObject["reportdatetime"] = m_ReportDateTime;     // 地震情報の報告日時 (JMA専用)
 
-        // qEQAlert.jsonファイルの設定を取得
-        auto JsonDocument = QJsonDocument::fromJson(byaryJson);
-        if (!JsonDocument.isArray()) {
-            JsonDocument.array() = QJsonArray();
-        }
-        auto jsonArray = JsonDocument.array();
+    // 新しいオブジェクトを配列に追加する
+    jsonArray.append(newObject);
 
-        // 新しいJSONオブジェクトを作成する
-        QJsonObject newObject;
-        newObject["id"]         = QJsonArray({m_ID});       // 発生した地震情報の地震ID
-        newObject["hypocentre"] = m_Name;                   // 発生した地震情報の震源地
-        newObject["prefs"]      = m_MaxIntPrefs.join(",");  // 発生した地震情報の最も震度の大きい都道府県
-        newObject["title"]      = title;                    // 新規作成したスレッドのタイトル
-        newObject["url"]        = url;                      // 新規作成したスレッドのURL
-        newObject["thread"]     = thread;                   // 新規作成したスレッド番号
-        newObject["date"]       = m_Time;                   // 発生した地震情報の日時
-        newObject["reportdatetime"] = m_ReportDateTime;     // 地震情報の報告日時 (JMA専用)
-
-        // 新しいオブジェクトを配列に追加する
-        jsonArray.append(newObject);
-
-        // 更新されたJSON配列をファイルに書き込む
-        JsonDocument.setArray(jsonArray);
-
-        if (!File.open(QIODevice::WriteOnly | QIODevice::Text)) {
-            std::cerr << QString("エラー : 地震情報のログファイルのオープンに失敗 %1").arg(File.errorString()).toStdString() << std::endl;
-            return -1;
-        }
-
-        // ログファイルへ書き込み
-        File.write(JsonDocument.toJson());
-
-        // ログファイルを閉じる
-        File.close();
-    }
-    catch (QException &ex) {
-        std::cerr << QString("エラー : 地震情報の追加に失敗 %1").arg(ex.what()).toStdString() << std::endl;
-        if (File.isOpen()) File.close();
-
+    // 更新されたJSON配列をファイルに書き込む
+    if (!JsonLog::writeArray(fileName, jsonArray)) {
+        std::cerr << QString("エラー : 地震情報の追加に失敗しました").toStdString() << std::endl;
         return -1;
     }
 
@@ -3075,6 +3021,7 @@ int EarthQuakeInfo::AddInfo(const QString &fileName, const QString &title, const
 // 発生した地震情報のログファイルに地震情報を更新する
 // !chttコマンドを使用する場合 : スレッドタイトル名、発生日時の更新、地震IDを更新
 // !chttコマンドを使用しない場合 : 発生日時、地震IDを更新
+// 更新するオブジェクトが存在しない場合は、1を返す
 int EarthQuakeInfo::UpdateInfo(const QString &fileName, bool bChangeTitle, const QString &title, int GetInfo)
 {
     QFileInfo infoLogFileInfo(fileName);
@@ -3090,119 +3037,96 @@ int EarthQuakeInfo::UpdateInfo(const QString &fileName, bool bChangeTitle, const
     // ロックの解除とファイルの削除を保証 (RAIIパターンを使用)
     LockFileGuard guard(lockFile);
 
-    // 発生した地震情報のログファイルを更新
-    QFile File(fileName);
-    if (!File.open(QIODevice::ReadOnly | QIODevice::Text)) {
-        std::cerr << QString("エラー : 地震情報のログファイルのオープンに失敗 %1").arg(File.errorString()).toStdString() << std::endl;
+    QJsonArray jsonArray;
+    if (!JsonLog::readArray(fileName, jsonArray)) {
+        std::cerr << QString("エラー : 地震情報のログファイルの読み込みに失敗しました").toStdString() << std::endl;
         return -1;
     }
 
-    try {
-        // ログファイルの読み込み
-        auto byaryJson = File.readAll();
-        File.close();
-
-        // qEQAlert.jsonファイルの設定を取得
-        auto JsonDocument = QJsonDocument::fromJson(byaryJson);
-        if (JsonDocument.isNull()) {
-            std::cerr << QString("エラー : 地震情報のログファイルに異常があります").toStdString() << std::endl;
-            return -1;
-        }
-
-        auto jsonArray = JsonDocument.array();
-        for (auto &&i : jsonArray) {
-            QJsonObject obj = i.toObject();
+    bool bUpdated = false;
+    for (auto &&i : jsonArray) {
+        QJsonObject obj = i.toObject();
 
 #if (QEQALERT_VERSION_MAJOR == 0 && QEQALERT_VERSION_MINOR == 1 && QEQALERT_VERSION_PATCH <= 2)
-            // 震源地("hypocentre"キーの値)が存在するかどうかを確認する
-            // 同じ震源地の場合は、ログファイルの該当オブジェクト("id"キー、"date"キー)を更新する
-            if (obj["hypocentre"].toString() == m_Name) {
-                // 地震発生日時("date"キー)を更新
-                obj["date"] = m_Time;
+        // 震源地("hypocentre"キーの値)が存在するかどうかを確認する
+        // 同じ震源地の場合は、ログファイルの該当オブジェクト("id"キー、"date"キー)を更新する
+        if (obj["hypocentre"].toString() == m_Name) {
+            // 地震発生日時("date"キー)を更新
+            obj["date"] = m_Time;
 
-                // 地震ID("id"キー配列)を追加
-                QJsonArray idArray = obj["id"].toArray();
-                idArray.append(m_ID);
-                obj["id"] = idArray;
+            // 地震ID("id"キー配列)を追加
+            QJsonArray idArray = obj["id"].toArray();
+            idArray.append(m_ID);
+            obj["id"] = idArray;
 
-                // 更新されたオブジェクトを配列に戻す
-                i = obj;
-            }
+            // 更新されたオブジェクトを配列に戻す
+            i = obj;
+            bUpdated = true;
+        }
 #else
-            // ログファイルから最も震度の大きい都道府県名を取得
-            auto        prefs           = obj["prefs"].toString("");
-            QStringList LogMaxIntPrefs  = {};
-            if (!prefs.isEmpty()) {
-                LogMaxIntPrefs = prefs.split(",");
+        // ログファイルから最も震度の大きい都道府県名を取得
+        auto        prefs           = obj["prefs"].toString("");
+        QStringList LogMaxIntPrefs  = {};
+        if (!prefs.isEmpty()) {
+            LogMaxIntPrefs = prefs.split(",");
 
-                for (auto &LogMaxIntPref : LogMaxIntPrefs) {
-                    // 同じ都道府県かどうかを確認
-                    if (m_MaxIntPrefs.contains(LogMaxIntPref)) {
-                        // 同じ都道府県が存在する場合
-                        // スレッドタイトル名を更新
-                        if (bChangeTitle) obj["title"] = title;
+            for (auto &LogMaxIntPref : LogMaxIntPrefs) {
+                // 同じ都道府県かどうかを確認
+                if (m_MaxIntPrefs.contains(LogMaxIntPref)) {
+                    // 同じ都道府県が存在する場合
+                    // スレッドタイトル名を更新
+                    if (bChangeTitle) obj["title"] = title;
 
-                        // 震源地("hypocentre"キー)を更新
-                        obj["hypocentre"] = m_Name;
+                    // 震源地("hypocentre"キー)を更新
+                    obj["hypocentre"] = m_Name;
 
-                        // 発生した地震情報の最も震度の大きい都道府県群("prefs"キー)を更新
-                        obj["prefs"]      = m_MaxIntPrefs.join(",");
+                    // 発生した地震情報の最も震度の大きい都道府県群("prefs"キー)を更新
+                    obj["prefs"]      = m_MaxIntPrefs.join(",");
 
-                        // 地震発生日時("date"キー)を更新
-                        obj["date"]       = m_Time;
+                    // 地震発生日時("date"キー)を更新
+                    obj["date"]       = m_Time;
 
-                        // JMA (気象庁) からデータを取得する場合、地震情報の報告日時("reportdatetime"キー)を更新
-                        if (GetInfo == 0) {
-                            obj["reportdatetime"] = m_ReportDateTime;
+                    // JMA (気象庁) からデータを取得する場合、地震情報の報告日時("reportdatetime"キー)を更新
+                    if (GetInfo == 0) {
+                        obj["reportdatetime"] = m_ReportDateTime;
+                    }
+
+                    // JMAからデータを取得する場合、同じ地震ID("id"キー配列)が存在するかどうかを確認して、存在しなければ追加
+                    // P2P地震情報からデータを取得する場合、地震ID("id"キー配列)を追加
+                    if (GetInfo == 0) {
+                        QJsonArray idArray = obj["id"].toArray();
+
+                        QStringList ids = {};
+                        for (const auto &value : idArray) {
+                            if (value.isString()) ids.append(value.toString());
                         }
 
-                        // JMAからデータを取得する場合、同じ地震ID("id"キー配列)が存在するかどうかを確認して、存在しなければ追加
-                        // P2P地震情報からデータを取得する場合、地震ID("id"キー配列)を追加
-                        if (GetInfo == 0) {
-                            QJsonArray idArray = obj["id"].toArray();
-
-                            QStringList ids = {};
-                            for (const auto &value : idArray) {
-                                if (value.isString()) ids.append(value.toString());
-                            }
-
-                            if (!ids.contains(m_ID)) {
-                                idArray.append(m_ID);
-                                obj["id"] = idArray;
-                            }
-                        }
-                        else if (GetInfo == 1) {
-                            QJsonArray idArray = obj["id"].toArray();
+                        if (!ids.contains(m_ID)) {
                             idArray.append(m_ID);
                             obj["id"] = idArray;
                         }
-
-                        // 更新されたオブジェクトを配列に戻す
-                        i = obj;
                     }
+                    else if (GetInfo == 1) {
+                        QJsonArray idArray = obj["id"].toArray();
+                        idArray.append(m_ID);
+                        obj["id"] = idArray;
+                    }
+
+                    // 更新されたオブジェクトを配列に戻す
+                    i = obj;
+                    bUpdated = true;
                 }
             }
+        }
 #endif
-        }
-
-        // 更新したJSONオブジェクトの配列をセット
-        JsonDocument.setArray(jsonArray);
-
-        if (!File.open(QIODevice::WriteOnly | QIODevice::Text)) {
-            std::cerr << QString("エラー : 地震情報のログファイルのオープンに失敗 %1").arg(File.errorString()).toStdString() << std::endl;
-            return -1;
-        }
-
-        // 更新したJSONオブジェクトの配列をログファイルに書き込む
-        File.write(JsonDocument.toJson());
-
-        // ログファイルを閉じる
-        File.close();
     }
-    catch (QException &ex) {
-        std::cerr << QString("エラー : 地震情報の更新に失敗 %1").arg(ex.what()).toStdString() << std::endl;
-        if (File.isOpen()) File.close();
 
+    // 更新するオブジェクトが存在しない場合
+    if (!bUpdated) return 1;
+
+    // 更新したJSONオブジェクトの配列をログファイルに書き込む
+    if (!JsonLog::writeArray(fileName, jsonArray)) {
+        std::cerr << QString("エラー : 地震情報の更新に失敗しました").toStdString() << std::endl;
         return -1;
     }
 

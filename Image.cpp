@@ -6,14 +6,17 @@
     #include <QTextCodec>
 #endif
 
+#include <QTimer>
 #include <iostream>
 #include "Image.h"
+#include "HtmlFetcher.h"
 
 
-Image::Image(EQIMAGEINFO &EQImageInfo, QObject *parent) :
-    m_EQImageInfo(EQImageInfo),                                 // 地震情報の震度画像を取得するためのオブジェクトを初期化
-    m_pManager(std::make_unique<QNetworkAccessManager>(this)),  // URLにアクセスするネットワークオブジェクトを初期化
-    QObject{parent}
+Image::Image(QNetworkAccessManager &manager, EQIMAGEINFO &EQImageInfo, QObject *parent) :
+    QObject{parent},
+    m_Manager(manager),                                         // URLにアクセスする共有ネットワークオブジェクトを初期化
+    m_Deadline(5000),                                           // 画像取得全体の制限時間を5[秒]に設定
+    m_EQImageInfo(EQImageInfo)                                  // 地震情報の震度画像を取得するためのオブジェクトを初期化
 {
 }
 
@@ -41,6 +44,31 @@ void Image::CleanupXPathObject(xmlXPathObjectPtr result)
 }
 
 
+// 制限時間内でGETを実行して、完了まで待機する
+QNetworkReply* Image::Get(QNetworkRequest request)
+{
+    if (m_Deadline.hasExpired()) {
+        std::cerr << QString("エラー : 震度画像の取得が制限時間を超えました").toStdString() << std::endl;
+        return nullptr;
+    }
+
+    // 掲示板への書き込み時に取得したクッキーは送信しない
+    request.setAttribute(QNetworkRequest::CookieLoadControlAttribute, QNetworkRequest::Manual);
+
+    auto pReply = m_Manager.get(request);
+
+    // 残り時間を超えた場合は中断する (中断してもfinishedシグナルは送信される)
+    QTimer::singleShot(static_cast<int>(m_Deadline.remainingTime()), pReply, &QNetworkReply::abort);
+
+    // レスポンス待機
+    QEventLoop loop;
+    QObject::connect(pReply, &QNetworkReply::finished, &loop, &QEventLoop::quit);
+    loop.exec();
+
+    return pReply;
+}
+
+
 // 該当する地震情報の震度画像が存在するURLを取得する
 int Image::FetchUrl(bool redirect, bool bShiftJIS)
 {
@@ -56,17 +84,17 @@ int Image::FetchUrl(bool redirect, bool bShiftJIS)
     }
 
     // Webページの取得
-    auto pReply = m_pManager->get(request);
-
-    // レスポンス待機
-    QEventLoop loop;
-    QObject::connect(pReply, &QNetworkReply::finished, &loop, &QEventLoop::quit);
-    loop.exec();
+    auto pReply = Get(request);
+    if (pReply == nullptr) return -1;
 
     // ダウンロードしたHTMLの内容から特定の属性の値を取得する
     if (pReply->error() != QNetworkReply::NoError) {
         // ステータスコードの確認
         int statusCode = pReply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+
+        // 半開状態のHTTP/2接続が残ると以降の通信が全て失敗するため、接続キャッシュを破棄する
+        if (HtmlFetcher::isNetworkError(pReply)) m_Manager.clearConnectionCache();
+
         if (statusCode == 404) {
             // 該当スレッドが存在しない(落ちている)場合
             pReply->deleteLater();
@@ -97,6 +125,8 @@ int Image::FetchUrl(bool redirect, bool bShiftJIS)
         htmlContent = pReply->readAll();
     }
 
+    pReply->deleteLater();
+
     // libxml2の初期化
     xmlInitParser();
 
@@ -105,7 +135,6 @@ int Image::FetchUrl(bool redirect, bool bShiftJIS)
     xmlDocPtr doc = htmlReadDoc((const xmlChar*)htmlContent.toStdString().c_str(), nullptr, "UTF-8", HTML_PARSE_RECOVER | HTML_PARSE_NOERROR | HTML_PARSE_NOWARNING);
     if (doc == nullptr) {
         std::cerr << QString("エラー : HTMLのパースに失敗しました").toStdString() << std::endl;
-        xmlCleanupParser();
         return -1;
     }
 
@@ -114,7 +143,6 @@ int Image::FetchUrl(bool redirect, bool bShiftJIS)
     if (context == nullptr) {
         std::cerr << QString("エラー : XPathコンテキストの生成に失敗しました").toStdString() << std::endl;
         xmlFreeDoc(doc);
-        xmlCleanupParser();
 
         return -1;
     }
@@ -125,7 +153,6 @@ int Image::FetchUrl(bool redirect, bool bShiftJIS)
         std::cerr << QString("エラー : XPath式の評価に失敗しました").toStdString() << std::endl;
         CleanupXPathContext(context);
         xmlFreeDoc(doc);
-        xmlCleanupParser();
 
         return -1;
     }
@@ -135,7 +162,6 @@ int Image::FetchUrl(bool redirect, bool bShiftJIS)
         CleanupXPathObject(result);
         CleanupXPathContext(context);
         xmlFreeDoc(doc);
-        xmlCleanupParser();
 
         return -1;
     }
@@ -178,7 +204,6 @@ int Image::FetchUrl(bool redirect, bool bShiftJIS)
                         CleanupXPathObject(result);
                         CleanupXPathContext(context);
                         xmlFreeDoc(doc);
-                        xmlCleanupParser();
 
                         return 0;
                     }
@@ -201,7 +226,6 @@ int Image::FetchUrl(bool redirect, bool bShiftJIS)
     CleanupXPathObject(result);
     CleanupXPathContext(context);
     xmlFreeDoc(doc);
-    xmlCleanupParser();
 
     return -1;
 }
@@ -229,16 +253,13 @@ int Image::FetchImageUrl(const QUrl &url, bool redirect, bool bShiftJIS)
     }
 
     // Webページの取得
-    auto pReply = m_pManager->get(request);
-
-    // レスポンス待機
-    QEventLoop loop;
-    QObject::connect(pReply, &QNetworkReply::finished, &loop, &QEventLoop::quit);
-    loop.exec();
+    auto pReply = Get(request);
+    if (pReply == nullptr) return -1;
 
     if (pReply->error() != QNetworkReply::NoError) {
         // 該当する震度画像があるWebページの取得に失敗した場合
         std::cerr << QString("エラー : %1").arg(pReply->errorString()).toStdString() << std::endl;
+        if (HtmlFetcher::isNetworkError(pReply)) m_Manager.clearConnectionCache();
         pReply->deleteLater();
 
         return -1;

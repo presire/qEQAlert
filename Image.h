@@ -5,6 +5,7 @@
 #include <QCoreApplication>
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
+#include <QDeadlineTimer>
 #include <QUrl>
 #include <memory>
 #include <libxml/HTMLparser.h>
@@ -31,7 +32,8 @@ class Image : public QObject
     Q_OBJECT
 
 private:    // Variables
-    std::unique_ptr<QNetworkAccessManager>  m_pManager;                             // URLにアクセスするネットワークオブジェクト
+    QNetworkAccessManager                   &m_Manager;                             // URLにアクセスする共有ネットワークオブジェクト (所有者は呼び出し元)
+    QDeadlineTimer                          m_Deadline;                             // 投稿前に行う画像取得(GET)全体の制限時間
     EQIMAGEINFO m_EQImageInfo;
     QString     m_Url,
                 m_ImageUrl;
@@ -42,9 +44,10 @@ public:     // Variables
 private:    // Methods
     void              CleanupXPathObject(xmlXPathObjectPtr result);
     void              CleanupXPathContext(xmlXPathContextPtr context);
+    QNetworkReply*    Get(QNetworkRequest request);                          // 制限時間内でGETを実行する (制限時間切れの場合はnullptr)
 
 public:     // Methods
-    explicit Image(EQIMAGEINFO &EQImageInfo, QObject *parent = nullptr);
+    explicit Image(QNetworkAccessManager &manager, EQIMAGEINFO &EQImageInfo, QObject *parent = nullptr);
     virtual ~Image();
 
     int     FetchUrl(bool redirect, bool bShiftJIS = false);
