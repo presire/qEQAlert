@@ -12,7 +12,7 @@ qEQAlertは、気象庁 (JMA) あるいはP2P地震情報からデータを取�
 該当スレッドに多くのレスがある場合はスクロールする手間が掛かるからです。  
 <br>
 
-発生した地震情報の場合は、震源地が同じ既存のスレッドが存在するときは該当スレッドに自動書き込み、  
+発生した地震情報の場合は、最大震度の都道府県が同じ既存のスレッドが存在するときは該当スレッドに自動書き込み、  
 該当スレッドが無ければ新規スレッドを自動作成します。  
 <br>
 
@@ -259,7 +259,7 @@ Cronを使用して本ソフトウェアを連携する場合は、設定ファ�
 **Cronを使用して、例えば1分ごとにラッパースクリプトを実行することにより、秒間隔で本ソフトウェアを実行することができます。**  
 <br>
 
-以下は、Crontabファイルを編集して、毎日24時間 10秒ごとに本ソフトウェアを実行する設定例です。  
+以下は、Crontabファイルを編集して、毎日24時間 20秒ごとに本ソフトウェアを実行する設定例です。  
 この例では、本ソフトウェアは/usr/local/bin/qEQAlertにインストールされています。  
 
     sudo crontab -e  
@@ -283,26 +283,29 @@ Cronを使用して本ソフトウェアを連携する場合は、設定ファ�
         dirname="$PWD/$dirname"
     fi
 
-    cd $dirname
+    cd "$dirname"
 
-    # 終了するまでの総秒数
-    END=60
+    # 現在時刻を取得
+    start_time=$(date +%s)
 
-    # 現在の秒数
-    SECONDS=0
+    # 1分間（3回の20秒間隔）ループ
+    for i in 1 2 3
+    do
+        # 実行中のプロセス確認 (本スクリプト自身と一致しないように、プロセス名の完全一致で確認する)
+        if ! pgrep -x "$appname" > /dev/null; then
+            # qEQAlertを実行して、完了まで待機
+            "$dirname/$appname" "$@"
+        fi
 
-    # 待機時間
-    WAIT=10
+        # 次の20秒間隔まで待機
+        current_time=$(date +%s)
+        elapsed=$((current_time - start_time))
+        next_interval=$(( (i * 20) ))
+        sleep_time=$((next_interval - elapsed))
 
-    # 60秒間 (1分) にわたって秒間隔で実行
-    while [ $SECONDS -lt $END ]; do
-        # qEQAlertを実行
-        "$dirname/$appname" "$@"
-
-        # 指定時間待機
-        sleep $WAIT
-
-        SECONDS=$(($SECONDS + $WAIT))
+        if [ $sleep_time -gt 0 ]; then
+            sleep $sleep_time
+        fi
     done
 <br>
 <br>
@@ -395,22 +398,6 @@ qEQAlertの設定ファイルであるqEQAlert.jsonファイルでは、
     <code>0</code>の場合 : JMA (気象庁) からデータを取得します。訓練・試験の電文は書き込みません。  
     <code>1</code>の場合 : P2P地震情報からデータを取得します。テスト用の緊急地震速報は書き込みません。  
     <br>
-  * alerturl  
-    デフォルト値 : <code>https://api.p2pquake.net/v2/history?codes=556&limit=1&offset=0</code>  
-    緊急地震速報(警報)のデータを取得するURLを指定します。  
-    <br>
-    現在、緊急地震速報(警報)では、P2P地震情報からのデータのみ取得できます。  
-    <br>
-  * infourl  
-    デフォルト値 : <code>https://www.data.jma.go.jp/developer/xml/feed/eqvol.xml</code>  
-    発生した地震情報のデータを取得するURLを指定します。  
-    <br>
-    JMA(気象庁)からデータを取得する場合 :  
-    <code>https://www.data.jma.go.jp/developer/xml/feed/eqvol.xml</code>  
-    <br>
-    P2P地震情報からデータを取得する場合 :  
-    <code>https://api.p2pquake.net/v2/history?codes=551&limit=1&offset=0</code>  
-    <br>
 * thread
   * from  
     デフォルト値 : <code>佐藤</code>  
@@ -444,6 +431,9 @@ qEQAlertの設定ファイルであるqEQAlert.jsonファイルでは、
     <br>
 
     書き込み時に必須です。  
+    <br>
+    投稿の成否が不明な場合は、掲示板のsubject.txtとdatを確認し、書き込まれていないときのみ再投稿します。  
+    これらを公開していない掲示板では、2重投稿になる可能性があります。  
     <br>
   * chtt  
     デフォルト値 : <code>false</code>  
@@ -582,6 +572,10 @@ qEQAlertの設定ファイルであるqEQAlert.jsonファイルでは、
 
 # 4. ログファイル
 
+ログファイルが破損している場合は、<code><ログファイル名>.broken-<日時></code>に退避した後、空のログファイルで初期化します。  
+退避したファイルは自動的に削除されません。  
+<br>
+
 ## 4.1 緊急地震速報のログファイル - eqalert.log
 
 緊急地震速報の場合は、常にスレッドを新規作成します。  
@@ -611,11 +605,11 @@ qEQAlertの設定ファイルであるqEQAlert.jsonファイルでは、
 
 ## 4.2 発生した地震情報のログファイル - eqinfo.log
 
-発生した地震情報の場合、同じ震源地で地震が起きたときは過去に立てたスレッドが生存している場合にのみ、該当スレッドに追加で書き込みます。  
+発生した地震情報の場合、最大震度の都道府県が同じ地震が起きたときは過去に立てたスレッドが生存している場合にのみ、該当スレッドに追加で書き込みます。  
 それ以外の場合は、スレッドを新規作成します。  
 <br>
 
-また、同じ震源地で地震が起きたとき、かつ、過去に立てたスレッドが存在しない場合は該当するオブジェクトが削除されます。  
+また、最大震度の都道府県が同じ地震が起きたとき、かつ、過去に立てたスレッドが存在しない場合は該当するオブジェクトが削除されます。  
 <br>
 
 このファイルは、以下に示すようなフォーマットになっています。    
@@ -646,7 +640,7 @@ qEQAlertの設定ファイルであるqEQAlert.jsonファイルでは、
             "thread": "1710858633",
             "title": "【地震】石川県能登地方 震度1 M3.2",
             "url": "https://www.example.com/test/read.cgi/sample/1710858633/"
-        }
+        },
         {
             "date": "2024/06/16 19:35:00",
             "hypocentre": "千葉県北西部",

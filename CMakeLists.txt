@@ -256,7 +256,7 @@ endif()
 
 
 ## ワンショット用ラッパーシェルスクリプト
-if(NOT (UNIX AND NOT APPLE AND NOT ${CMAKE_SYSTEM_NAME} MATCHES "BSD"))
+if(UNIX AND NOT APPLE AND NOT ${CMAKE_SYSTEM_NAME} MATCHES "BSD")
     ## ワンショット用ラッパーシェルスクリプトのインストールルール
     configure_file(${CMAKE_CURRENT_SOURCE_DIR}/Scripts/qEQAlert.sh.in ${CMAKE_CURRENT_BINARY_DIR}/Scripts/qEQAlert.sh @ONLY)
 
